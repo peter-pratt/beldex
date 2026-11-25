@@ -3173,11 +3173,13 @@ TEST(GatewayBridgeRotation, the_standbys_last_sign_of_life_is_tracked)
   cur.process_bridge_standby_liveness_tx(step_tx(gateway_takeover_action::complete, 450, b), 500);
   EXPECT_TRUE(rec().empty());
 
-  // A proof for a standby the state lost track of puts it right.
+  // A proof from a standby that is not the named one changes nothing.
+  cur.process_bridge_standby_liveness_tx(step_tx(gateway_takeover_action::standby_alive, 590, a), 600);
+  EXPECT_TRUE(rec().empty());
+  cur.process_bridge_standby_liveness_tx(step_tx(gateway_takeover_action::name_standby, 4, a), 580);
   cur.process_bridge_standby_liveness_tx(step_tx(gateway_takeover_action::standby_alive, 590, a), 600);
   ASSERT_EQ(rec().size(), 1u);
-  EXPECT_EQ(rec()[0].standby, a);
-  EXPECT_EQ(rec()[0].last_seen(), 600u);
+  EXPECT_EQ(rec()[0].last_seen(), 590u);
 
   // It survives the state's serialization; older states load with none.
   master_node_list::state_serialized s{};
@@ -3528,6 +3530,73 @@ TEST(GatewayStandbyRounds, what_makes_a_standby_due)
   // A key still collecting is not waiting either.
   cur.bridge_key_attestations.push_back(attested(waiting, 1100, others, 0));
   ASSERT_TRUE(cur.bridge_standby_due(NET_FC, 1001 + stale, no_resolver, owner_members, reason)) << reason;
+}
+
+// A block's transactions are all checked against the state before it, so an old standby's proof can
+// follow the hand-over that dropped it in one block. It must not bring that standby back: no new
+// round would be drawn until it went stale (about a day on mainnet).
+TEST(GatewayStandbyRounds, a_proof_after_the_hand_over_in_one_block_does_not_revive_the_standby)
+{
+  master_node_list::state_t cur(nullptr);
+  std::vector<crypto::public_key> old_committee, new_committee, others;
+  for (uint8_t who = 1; who <= 6; ++who)
+    old_committee.push_back(seat_run_by(cur, who));
+  for (uint8_t who = 11; who <= 16; ++who)
+    new_committee.push_back(seat_run_by(cur, who));
+  for (uint8_t who = 21; who <= 26; ++who)
+    others.push_back(seat_run_by(cur, who));
+  const crypto::eddsa_public_key old_owner = new_vk(), new_owner = new_vk(), standby = new_vk(), next_standby = new_vk();
+  track_gateway(cur, old_owner);
+  const crypto::public_key gw = cur.bridge_gateway_owners[0].gateway_id;
+  cur.bridge_key_attestations.push_back(attested(old_owner, 0, old_committee));
+  cur.bridge_key_attestations.push_back(attested(new_owner, 0, new_committee));
+  auto step_tx = [&](gateway_takeover_action action, uint64_t at, const crypto::eddsa_public_key& key) {
+    tx_extra_gateway_takeover t{};
+    t.version = 1; t.gateway_id = gw; t.action = action; t.started_height = at; t.new_owner = key;
+    t.sig = crypto::signature{};
+    transaction tx{};
+    EXPECT_TRUE(add_gateway_takeover_to_tx_extra(tx.extra, t));
+    return tx;
+  };
+  auto process = [&](const transaction& tx, uint64_t height) {
+    cur.process_bridge_gateway_owner_tx(NET_FC, tx);
+    cur.process_bridge_standby_liveness_tx(tx, height);
+  };
+
+  process(step_tx(gateway_takeover_action::name_standby, 1, standby), 410);
+  process(step_tx(gateway_takeover_action::standby_alive, 520, standby), 525);
+  ASSERT_EQ(cur.bridge_standby_liveness.size(), 1u);
+
+  // Block 532: the hand-over, then the dropped standby's proof over block 530.
+  tx_extra_gateway_descriptor_operation op{};
+  op.op_type = gateway_descriptor_op_type::update_address;
+  op.address_id = gw;
+  op.descriptor.version = 2;
+  op.descriptor.owner_key = new_owner;
+  op.descriptor.flags = GATEWAY_FLAG_BRIDGE_RESERVE;
+  transaction hand_over{};
+  add_gateway_descriptor_operation_to_tx_extra(hand_over.extra, op);
+  process(hand_over, 532);
+  EXPECT_TRUE(cur.bridge_standby_liveness.empty());
+  process(step_tx(gateway_takeover_action::standby_alive, 530, standby), 532);
+  EXPECT_TRUE(cur.bridge_standby_liveness.empty()) << "the dropped standby is back";
+
+  std::vector<crypto::public_key> owner_members;
+  std::string reason;
+  EXPECT_TRUE(cur.bridge_standby_due(NET_FC, 540, no_resolver, owner_members, reason)) << reason;
+  cur.update_bridge_standby_rounds(NET_FC, hf::hf23_bridge, 540, no_resolver);
+  EXPECT_EQ(cur.bridge_standby_rounds.size(), 1u);
+
+  // Nor does it displace a standby named in its place.
+  process(step_tx(gateway_takeover_action::name_standby, 3, next_standby), 560);
+  process(step_tx(gateway_takeover_action::standby_alive, 550, standby), 560);
+  ASSERT_EQ(cur.bridge_standby_liveness.size(), 1u);
+  EXPECT_EQ(cur.bridge_standby_liveness[0].standby, next_standby);
+  EXPECT_EQ(cur.bridge_standby_liveness[0].last_seen(), 560u);
+
+  // The named standby's own proof still counts.
+  process(step_tx(gateway_takeover_action::standby_alive, 570, next_standby), 575);
+  EXPECT_EQ(cur.bridge_standby_liveness[0].last_seen(), 570u);
 }
 
 TEST(GatewayStandbyRounds, too_few_seats_draw_no_committee)

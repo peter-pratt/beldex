@@ -3751,10 +3751,11 @@ namespace master_nodes
           const auto *vk = std::get_if<crypto::eddsa_public_key>(&t.new_owner);
           if (!vk)
             break;
-          // A proof names its standby, so a record that is missing (named before this was
-          // tracked) or behind is put right by the next proof.
+          // Only the named standby's proof counts. A block's transactions are all checked
+          // against the state before it, so a proof can follow the hand-over that dropped its
+          // standby in the same block: it must not bring that standby back.
           if (bridge_standby_liveness.empty() || bridge_standby_liveness.front().standby != *vk)
-            bridge_standby_liveness.assign(1, bridge_standby_liveness_entry(bridge_gw, *vk, block_height));
+            break;
           auto &rec = bridge_standby_liveness.front();
           rec.alive_height = std::max(rec.alive_height, t.started_height);
           break;
