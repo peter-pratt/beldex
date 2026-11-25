@@ -503,7 +503,15 @@ class MNNetwork:
         # ---- Sovereign Bridge (HF23): bond the committee seats ----
         # Each operator wallet locks the 100k BDX BRIDGE_BOND for its own MN via
         # the daemon-signed registration blob (one seat per operator identity).
-        if self.operators:
+        # DEVNET_BRIDGE_BOND_LATER=1 leaves the operators funded and their master nodes
+        # registered but no seat bonded: register-seats.sh bonds them later, one at a time,
+        # the way operators do on a public network.
+        if self.operators and os.environ.get("DEVNET_BRIDGE_BOND_LATER") == "1":
+            vprint(
+                "{} operator wallets funded, no bridge seat bonded yet "
+                "(DEVNET_BRIDGE_BOND_LATER=1): bond them with ./register-seats.sh".format(len(self.operators))
+            )
+        elif self.operators:
             vprint(
                 "Bonding {} bridge seats (100,000 BDX bond each): ".format(
                     len(self.operators)
