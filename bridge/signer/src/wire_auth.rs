@@ -434,6 +434,7 @@ mod tests {
             SessionMsg::Round(vec![9, 9, 9]),
             SessionMsg::Signature(vec![0xcd; 64]),
             SessionMsg::DistributeAck,
+            SessionMsg::Ready,
         ] {
             let msg = wire(2, body);
             let frame = sign_wire(&signer, &msg).unwrap();

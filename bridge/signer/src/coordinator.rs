@@ -256,6 +256,10 @@ where
     /// drop them as belonging to an unopened session. Held as `(fact hash, body)`.
     pub rotation_ack_inbox: Vec<([u8; 32], Vec<u8>)>,
     live: BTreeMap<[u8; 32], LiveSession>,
+    /// The round each member, this one included, last said it runs next.
+    ready: BTreeMap<u16, ReadyWord>,
+    /// This node's steps so far, to tell how old a [`ReadyWord`] is.
+    steps: u64,
     /// Session frames that some peers missed, re-sent to just those peers every step.
     resend: Vec<Resend>,
     /// Why signing is held, if it is (see [`crate::solvency::SolvencyGuard`]). While held,
@@ -311,6 +315,18 @@ impl OpenGate {
         crossed
     }
 }
+
+/// A member's word that it runs this round next, and the step of this node it arrived in.
+#[derive(Debug, Clone, Copy)]
+struct ReadyWord {
+    session: [u8; 32],
+    attempt: u32,
+    step: u64,
+}
+
+/// Steps a [`ReadyWord`] stays good for. A member repeats its word every step until it starts
+/// the round, so one gone quiet longer has started it, stopped, or given it up.
+const READY_STEPS: u64 = 2;
 
 /// A session frame sent once (an ACK/NACK, the aggregate, a DistributeAck) that did not
 /// reach every peer. A peer that misses one cannot count it, so the session would sit
@@ -373,6 +389,8 @@ where
             sign_settle_steps: 1,
             rotation_ack_inbox: Vec::new(),
             live: BTreeMap::new(),
+            ready: BTreeMap::new(),
+            steps: 0,
             resend: Vec::new(),
             hold: None,
             open_gate: None,
@@ -398,6 +416,7 @@ where
         net: &mut T,
     ) -> StepReport {
         let mut report = StepReport::default();
+        self.steps += 1;
         self.open_ready(orch, &mut report);
         self.pump_inbox(net, &mut report);
         self.resend_undelivered(net);
@@ -452,6 +471,11 @@ where
             // unopened-session drop below would discard it.
             if let SessionMsg::RotationAckSig(body) = &msg.body {
                 self.rotation_ack_inbox.push((msg.payload_hash, body.clone()));
+                continue;
+            }
+            if msg.body == SessionMsg::Ready {
+                let word = ReadyWord { session: msg.payload_hash, attempt: msg.attempt, step: self.steps };
+                self.ready.insert(msg.from, word);
                 continue;
             }
             let Some(live) = self.live.get_mut(&msg.payload_hash) else {
@@ -621,27 +645,62 @@ where
         report: &mut StepReport,
     ) {
         let mut finished: Vec<[u8; 32]> = Vec::new();
-        // The one session whose round runs this step, on every node: the first, in the map
-        // order all nodes share, that is ready to sign — whether or not this node is one of
-        // its signers. A node outside that session's signer set signs nothing this step. If
-        // it went on to the next session instead, it would wait at that round's barrier for
-        // members busy in this one, while they wait for it in theirs, and each round would
-        // time out against the other (seen on the devnet: a takeover's EVM and gateway
-        // completes, signed by overlapping sets, stalled for half an hour).
+        // A round blocks this node until it ends, so it must not start one whose other signers
+        // are about to start another: each would wait at its own barrier for members blocked
+        // in the other. The order of the map is shared, but which sessions are ready is not:
+        // every node steps on its own clock, and one that saw a session's last ACK a step
+        // later went on to the next session (seen on BSC testnet: two members in each of two
+        // rounds, for ten minutes). So a signer says which round it runs next, and starts it
+        // only once all its signers have said the same.
         let settle = self.sign_settle_steps;
         let hold = self.hold.is_some();
-        let turn: Option<[u8; 32]> = self
+        let me = self.self_index;
+        // The rounds this node could run: session, attempt, signers, steps in this stage.
+        let runnable: Vec<([u8; 32], u32, Vec<u16>, u32)> = self
             .live
             .iter()
-            .find(|(_, l)| {
-                let ticks = if l.session.stage() == l.last_stage { l.ticks_in_stage } else { 0 };
+            .filter(|(_, l)| {
                 l.session.stage() == Stage::Sign
                     && l.signature.is_none()
+                    && l.acked
                     && (!hold || matches!(l.duty, Duty::Takeover(_)))
-                    && ticks >= settle
-                    && l.session.canonical_signers().is_some()
             })
-            .map(|(sk, _)| *sk);
+            .filter_map(|(sk, l)| {
+                let signers = l.session.canonical_signers().filter(|s| s.contains(&me))?;
+                let ticks = if l.session.stage() == l.last_stage { l.ticks_in_stage } else { 0 };
+                Some((*sk, l.session.attempt(), signers, ticks))
+            })
+            .collect();
+        let said = |ready: &BTreeMap<u16, ReadyWord>, m: u16, sk: &[u8; 32], attempt: u32| {
+            ready.get(&m).is_some_and(|w| {
+                w.session == *sk && w.attempt == attempt && w.step + READY_STEPS >= self.steps
+            })
+        };
+        let agreed = |ready: &BTreeMap<u16, ReadyWord>, r: &([u8; 32], u32, Vec<u16>, u32)| {
+            r.3 >= settle && r.2.iter().all(|&m| said(ready, m, &r.0, r.1))
+        };
+        // Keep to the round this node named, if its signers all agree on it: they may have
+        // started it already. Otherwise name the first, in the order all nodes share.
+        let mut next = runnable.iter().find(|r| agreed(&self.ready, r));
+        let mut turn = next.map(|r| r.0);
+        if next.is_none() {
+            next = runnable.first();
+            if let Some(r) = next {
+                let word = ReadyWord { session: r.0, attempt: r.1, step: self.steps };
+                self.ready.insert(me, word);
+                let m = Self::msg_for(&self.live[&r.0].session, me, SessionMsg::Ready);
+                // Repeated every step until the round starts, so a lost copy is replaced.
+                crate::wire::note_send_failure("session ready", net.broadcast(&m));
+                turn = agreed(&self.ready, r).then_some(r.0);
+            }
+        }
+        // A round that waits for another's turn is not stuck: its stage clock stands still.
+        let next = next.map(|r| r.0);
+        let in_line = |sk: &[u8; 32]| Some(*sk) != next && runnable.iter().any(|r| r.0 == *sk);
+        if let Some(sk) = turn {
+            // Should the round fail, it starts again only on everyone's new word.
+            self.ready.retain(|_, w| w.session != sk);
+        }
 
         for (sk, live) in self.live.iter_mut() {
             // Reset per-attempt local state after an engine retry (fresh leader, re-verify).
@@ -708,8 +767,8 @@ where
                     // Only members that accepted the proposal participate in signing (C.5).
                     // Gated on: (a) the ACK-settle delay, so every node derives the SAME
                     // canonical participant set (its peers' barriers wait on exactly that
-                    // set); and (b) one signing round per step, for the same session on every
-                    // node (`turn`) — the scheme drivers are blocking and bind a per-leg mesh
+                    // set); and (b) one signing round per step, the one all its signers have
+                    // agreed to run next (`turn`) — the scheme drivers are blocking and bind a per-leg mesh
                     // port, so fanning out over several duties at once would have nodes
                     // waiting on each other's barriers.
                     if live.signature.is_none()
@@ -781,7 +840,9 @@ where
             if finished.contains(sk) {
                 // completed above; only the Aborted requeue below still applies
             } else if live.session.stage() == live.last_stage {
-                live.ticks_in_stage += 1;
+                if !in_line(sk) {
+                    live.ticks_in_stage += 1;
+                }
                 if live.ticks_in_stage >= self.stage_timeout_ticks
                     && !live.session.stage().is_terminal()
                 {
@@ -1300,7 +1361,7 @@ mod tests {
             node.orch.observe(Duty::Mint(mint_ev(1000)));
         }
         let all: Vec<usize> = (0..n).collect();
-        run_steps(&mut nodes, &all, 4);
+        run_steps(&mut nodes, &all, 5);
         let straggler = nodes[5].coord.live.values().next().expect("node 5 still working");
         assert_eq!(straggler.session.attempt(), 0, "no retry was needed");
         assert!(straggler.signature.is_some(), "node 5 holds the verified aggregate");
@@ -1721,26 +1782,19 @@ mod tests {
             (&mint_a, &mint_b, *signers_b.iter().find(|i| !signers_a.contains(i)).unwrap())
         };
         let policy = &mut nodes[1].coord.policy;
-        let second_msg = { let p = policy.build(second).unwrap(); policy.signing_message(second, &p) };
-        let started_second = rounds
-            .borrow()
-            .iter()
-            .find(|(_, i, m)| *i == outsider && *m == second_msg)
-            .map(|(s, _, _)| *s);
-        let finished_first = completions
-            .borrow()
-            .iter()
-            .find(|(_, i, k)| *i == outsider && *k == first.key())
-            .map(|(s, _, _)| *s)
-            .expect("the outsider completes the first duty");
+        let mut message = |d: &Duty| { let p = policy.build(d).unwrap(); policy.signing_message(d, &p) };
+        let (first_msg, second_msg) = (message(first), message(second));
+        let rounds = rounds.borrow();
         // (It may not run the second round at all: a quicker signer's aggregate can complete
-        // it first. What it must never do is start it while the first is still open.)
-        if let Some(started) = started_second {
+        // it first. What it must never do is start it while a signer has the first to run.)
+        if let Some(at) = rounds.iter().position(|(_, i, m)| *i == outsider && *m == second_msg) {
             assert!(
-                started >= finished_first,
-                "node {outsider} started the second round at step {started}, before the first was done (step {finished_first})"
+                rounds[at..].iter().all(|(_, _, m)| *m != first_msg),
+                "node {outsider} started the second round before the first was over: {:?}",
+                rounds.iter().map(|(s, i, m)| (s, i, *m == first_msg)).collect::<Vec<_>>()
             );
         }
+        assert!(rounds.iter().any(|(_, _, m)| *m == first_msg));
 
         // Both mints still complete: A on the five that agreed, B everywhere.
         let done = completions.borrow();
@@ -1772,5 +1826,285 @@ mod tests {
             assert_eq!(node.coord.live_count(), 0);
         }
     }
-}
 
+    // ---- committee simulation: each member on its own clock, a signing round blocking it ----
+
+    /// Virtual time shared by the simulated members' threads. One member runs at a time, the
+    /// one with the earliest wake-up, so a run is a function of its seed.
+    struct SimClock {
+        state: std::sync::Mutex<SimClockState>,
+        turn: std::sync::Condvar,
+    }
+    struct SimClockState {
+        now_ms: u64,
+        wake: Vec<Option<u64>>,
+        running: Option<usize>,
+    }
+    impl SimClock {
+        fn next(s: &mut SimClockState) {
+            s.running = s.wake.iter().enumerate().filter_map(|(i, w)| w.map(|t| (t, i))).min().map(|(t, i)| {
+                s.now_ms = s.now_ms.max(t);
+                i
+            });
+        }
+        fn sleep_until(&self, i: usize, t: u64) -> u64 {
+            let mut s = self.state.lock().unwrap();
+            s.wake[i] = Some(t);
+            if s.running == Some(i) {
+                Self::next(&mut s);
+                self.turn.notify_all();
+            }
+            while s.running != Some(i) {
+                s = self.turn.wait(s).unwrap();
+            }
+            s.now_ms
+        }
+        fn now(&self) -> u64 {
+            self.state.lock().unwrap().now_ms
+        }
+        fn leave(&self, i: usize) {
+            let mut s = self.state.lock().unwrap();
+            s.wake[i] = None;
+            Self::next(&mut s);
+            self.turn.notify_all();
+        }
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            if n == 0 { 0 } else { self.0 % n }
+        }
+    }
+
+    #[derive(Clone)]
+    struct SimBus {
+        queues: std::sync::Arc<std::sync::Mutex<Vec<Vec<(u64, Vec<u8>)>>>>,
+        clock: std::sync::Arc<SimClock>,
+        index: usize,
+        latency_ms: u64,
+        mute: bool,
+    }
+    impl SessionTransport for SimBus {
+        fn broadcast(&mut self, msg: &WireMsg) -> Result<(), crate::wire::MeshError> {
+            let n = self.queues.lock().unwrap().len();
+            let me = self.index;
+            for i in (0..n).filter(|&i| i != me) {
+                self.send_to(i as u16, msg)?;
+            }
+            Ok(())
+        }
+        fn send_to(&mut self, peer: u16, msg: &WireMsg) -> Result<(), crate::wire::MeshError> {
+            if self.mute && msg.body == SessionMsg::Ready {
+                return Ok(());
+            }
+            let at = self.clock.now() + self.latency_ms;
+            self.queues.lock().unwrap()[peer as usize].push((at, msg.encode()));
+            Ok(())
+        }
+        fn poll(&mut self) -> Result<Option<WireMsg>, crate::wire::MeshError> {
+            let now = self.clock.now();
+            let mut q = self.queues.lock().unwrap();
+            let q = &mut q[self.index];
+            match q.iter().position(|(at, _)| *at <= now) {
+                Some(k) => Ok(Some(WireMsg::decode(&q.remove(k).1).expect("decode"))),
+                None => Ok(None),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct SimConfig {
+        /// Members and how many sign.
+        size: (usize, usize),
+        stage_ticks: u32,
+        duties: usize,
+        /// A member's own work before each step (watcher and chain reads): at least this long,
+        base_ms: u64,
+        /// and up to this much longer.
+        work_ms: u64,
+        /// The time a round waits for its other signers.
+        round_wait_ms: u64,
+        /// Members starting up to this far apart.
+        start_ms: u64,
+        limit_ms: u64,
+        /// A member first sees each duty up to this long after the start.
+        seen_ms: u64,
+        /// Members that never run (bit mask).
+        dead: u32,
+        /// Members that agree to every proposal but take part in no round.
+        mute: u32,
+        /// Members that stop for good at this time.
+        dies: u32,
+        dies_ms: u64,
+    }
+    #[derive(Debug, Default)]
+    struct SimResult {
+        /// Rounds that gave up, per member entry.
+        failed_rounds: usize,
+        /// When each duty was first completed by any member.
+        landed_ms: Vec<u64>,
+        /// Each round that gave up: when, who, and which.
+        log: Vec<String>,
+    }
+
+    fn simulate(seed: u64, cfg: SimConfig) -> SimResult {
+        use std::collections::BTreeSet;
+        use std::sync::{Arc, Condvar, Mutex};
+        let (n, t) = cfg.size;
+        let (poll_ms, stage_ticks) = (5_000u64, cfg.stage_ticks);
+        let mut rng = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1);
+        for _ in 0..8 {
+            rng.below(1);
+        }
+        let starts: Vec<u64> = (0..n).map(|_| rng.below(poll_ms) + rng.below(cfg.start_ms + 1)).collect();
+        let clock = Arc::new(SimClock {
+            state: Mutex::new(SimClockState { now_ms: 0, wake: starts.iter().map(|s| Some(*s)).collect(), running: None }),
+            turn: Condvar::new(),
+        });
+        let queues = Arc::new(Mutex::new(vec![Vec::new(); n]));
+        // (message, attempt) -> members waiting in that round; a round done for its signers
+        type Rounds = BTreeMap<(Vec<u8>, u32), BTreeSet<u16>>;
+        let rounds: Arc<Mutex<(Rounds, BTreeSet<(Vec<u8>, u32)>)>> = Arc::default();
+        let result = Arc::new(Mutex::new(SimResult::default()));
+        let landed: Arc<Mutex<BTreeMap<DutyKey, u64>>> = Arc::default();
+        let duties: Vec<Duty> = (0..cfg.duties)
+            .map(|k| {
+                let mut txid = [0u8; 32];
+                txid[0] = k as u8 + 1;
+                txid[1..9].copy_from_slice(&seed.to_le_bytes());
+                Duty::Mint(MintEvent { beldex_txid: txid, output_index: 0, dst_chain: ChainId(1), to: [0x22; 20], amount: 1000 })
+            })
+            .collect();
+        SimClock::next(&mut clock.state.lock().unwrap());
+        std::thread::scope(|scope| {
+            for i in 0..n {
+                let (clock, queues, rounds, result, landed, duties) =
+                    (clock.clone(), queues.clone(), rounds.clone(), result.clone(), landed.clone(), duties.clone());
+                let mut rng = Rng(rng.below(u64::MAX) | 1);
+                let start = starts[i];
+                let seen: Vec<u64> = duties.iter().map(|_| rng.below(cfg.seen_ms + 1)).collect();
+                scope.spawn(move || {
+                    clock.sleep_until(i, start);
+                    if cfg.dead >> i & 1 == 1 {
+                        clock.leave(i);
+                        return;
+                    }
+                    let (c, r, res) = (clock.clone(), rounds, result.clone());
+                    let sign = move |_leg: Leg, message: &[u8], signers: &[u16], attempt: u32| -> Result<Vec<u8>, String> {
+                        if cfg.mute >> i & 1 == 1 {
+                            return Err("mute".into());
+                        }
+                        let key = (message.to_vec(), attempt);
+                        let began = c.now();
+                        r.lock().unwrap().0.entry(key.clone()).or_default().insert(i as u16);
+                        loop {
+                            {
+                                let mut g = r.lock().unwrap();
+                                if g.1.contains(&key) || signers.iter().all(|s| g.0[&key].contains(s)) {
+                                    g.1.insert(key.clone());
+                                    drop(g);
+                                    c.sleep_until(i, c.now() + 3_000); // the round itself
+                                    r.lock().unwrap().0.get_mut(&key).unwrap().remove(&(i as u16));
+                                    return mock_sign(Leg::Pevm, message, signers, attempt);
+                                }
+                                if c.now() >= began + cfg.round_wait_ms {
+                                    g.0.get_mut(&key).unwrap().remove(&(i as u16));
+                                    drop(g);
+                                    let mut res = res.lock().unwrap();
+                                    res.failed_rounds += 1;
+                                    res.log.push(format!("{:>6}s member {i}: round {:02x} attempt {attempt} gave up, signers {signers:?}", c.now() / 1000, sha256(message)[0]));
+                                    return Err("no HELLO".into());
+                                }
+                            }
+                            c.sleep_until(i, c.now() + 250);
+                        }
+                    };
+                    let (c, land) = (clock.clone(), landed.clone());
+                    let mut coord = Coordinator::new(
+                        committee(n, t),
+                        i as u16,
+                        MintPolicy { contracts: contracts() },
+                        mock_verify,
+                        sign,
+                        move |d: &Duty, _p: &[u8], _s: &[u8]| {
+                            land.lock().unwrap().entry(d.key()).or_insert(c.now());
+                            ExecOutcome::Submitted
+                        },
+                    );
+                    coord.stage_timeout_ticks = stage_ticks;
+                    coord.open_gate = Some(OpenGate::new(OpenGate::blocks_for(n, t, stage_ticks, poll_ms / 1000, 30)));
+                    let mut orch = Orchestrator::new();
+                    let mut net = SimBus { queues, clock: clock.clone(), index: i, latency_ms: 50, mute: cfg.mute >> i & 1 == 1 };
+                    while clock.now() < (if cfg.dies >> i & 1 == 1 { cfg.dies_ms } else { cfg.limit_ms }) && landed.lock().unwrap().len() < duties.len() {
+                        let now = clock.sleep_until(i, clock.now() + cfg.base_ms + rng.below(cfg.work_ms + 1));
+                        for (d, seen) in duties.iter().zip(&seen) {
+                            if now >= *seen {
+                                orch.observe(d.clone());
+                            }
+                            // The chain shows it: every member's reconciliation settles it.
+                            if landed.lock().unwrap().get(&d.key()).is_some_and(|at| now >= at + 15_000) {
+                                orch.mark_done(&d.key());
+                            }
+                        }
+                        if let Some(g) = coord.open_gate.as_mut() {
+                            g.observe(1000 + now / 30_000);
+                        }
+                        coord.step(&mut orch, &mut net);
+                        clock.sleep_until(i, clock.now() + poll_ms);
+                    }
+                    clock.leave(i);
+                });
+            }
+        });
+        let mut out = std::mem::take(&mut *result.lock().unwrap());
+        out.landed_ms = landed.lock().unwrap().values().copied().collect();
+        out
+    }
+
+    const SIM: SimConfig = SimConfig {
+        size: (6, 4), stage_ticks: 4, duties: 2, base_ms: 0, work_ms: 3_000, round_wait_ms: 60_000, start_ms: 0, limit_ms: 3_600_000,
+        seen_ms: 0, dead: 0, mute: 0, dies: 0, dies_ms: 0,
+    };
+
+    /// Duties open together, and each member steps on its own clock: members that judged a
+    /// session ready a step apart started different rounds and blocked each other (one run in
+    /// three with two duties). They must all run the same one, in turn.
+    #[test]
+    fn members_on_their_own_clocks_never_start_different_rounds() {
+        for duties in [1, 2, 4] {
+            for seed in 1..=60 {
+                let r = simulate(seed, SimConfig { duties, ..SIM });
+                assert_eq!(r.failed_rounds, 0, "duties {duties} seed {seed}: {:?}", r.log);
+                assert_eq!(r.landed_ms.len(), duties, "duties {duties} seed {seed}");
+                let last = r.landed_ms.iter().max().unwrap();
+                assert!(*last < 200_000, "duties {duties} seed {seed}: last signed at {last} ms");
+            }
+        }
+    }
+
+    /// Waiting for everyone's word must not let a member that is down, that stops, or that
+    /// saw a duty later than the others, hold the duties up for good.
+    #[test]
+    fn duties_complete_with_members_down_stopping_or_late() {
+        let cases = [
+            ("two down", SimConfig { dead: 0b1010, ..SIM }),
+            ("one stops", SimConfig { dies: 0b10, dies_ms: 102_000, ..SIM }),
+            ("two stop", SimConfig { dies: 0b1010, dies_ms: 110_000, ..SIM }),
+            ("duties seen apart", SimConfig { seen_ms: 120_000, ..SIM }),
+            ("started apart", SimConfig { start_ms: 60_000, ..SIM }),
+            ("a signer that is not needed never says ready", SimConfig { mute: 0b100000, ..SIM }),
+        ];
+        for (name, cfg) in cases {
+            for duties in [1, 2, 4] {
+                for seed in 1..=30 {
+                    let r = simulate(seed, SimConfig { duties, ..cfg });
+                    assert_eq!(r.landed_ms.len(), duties, "{name}, duties {duties} seed {seed}: {:?}", r.log);
+                }
+            }
+        }
+    }
+}

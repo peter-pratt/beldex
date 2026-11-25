@@ -50,6 +50,10 @@ pub enum SessionMsg {
     ///
     /// Body: `committee_index(u16 LE) ‖ signature(64)`.
     RotationAckSig(Vec<u8>),
+    /// Signer → all: this session's round is the one I will run next. A member runs one
+    /// round at a time and is blocked while it waits in it, so it starts one only once
+    /// every signer of that round has said so.
+    Ready,
 }
 
 /// A full, routable session message.
@@ -81,6 +85,7 @@ const T_ROUND: u8 = 3;
 const T_SIGNATURE: u8 = 4;
 const T_DIST_ACK: u8 = 5;
 const T_ROTATION_ACK_SIG: u8 = 6;
+const T_READY: u8 = 7;
 
 fn leg_to_u8(l: Leg) -> u8 {
     match l {
@@ -128,6 +133,7 @@ impl WireMsg {
                 out.push(T_ROTATION_ACK_SIG);
                 push_bytes(&mut out, b);
             }
+            SessionMsg::Ready => out.push(T_READY),
         }
         out
     }
@@ -157,6 +163,7 @@ impl WireMsg {
             T_SIGNATURE => SessionMsg::Signature(take_bytes(rest)?),
             T_DIST_ACK => SessionMsg::DistributeAck,
             T_ROTATION_ACK_SIG => SessionMsg::RotationAckSig(take_bytes(rest)?),
+            T_READY => SessionMsg::Ready,
             _ => return Err(WireError::BadTag),
         };
         Ok(WireMsg { leg, epoch, payload_hash, attempt, from, body })
@@ -230,6 +237,8 @@ pub fn apply(session: &mut Session, wire: &WireMsg) -> Result<(), DispatchError>
         // which handles it before dispatch. Reaching here means no collector was
         // listening; ignore it rather than failing a live signing session.
         SessionMsg::RotationAckSig(_) => Ok(()),
+        // The coordinator's, which keeps the latest from each member.
+        SessionMsg::Ready => Ok(()),
     };
 
     match r {
