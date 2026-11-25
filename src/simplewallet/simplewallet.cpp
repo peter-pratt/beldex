@@ -6054,7 +6054,7 @@ bool simple_wallet::transfer_main(Transfer transfer_type, const std::vector<std:
                                 << cryptonote::supported_bridge_chains_str(m_wallet->nettype());
               return false;
             }
-            if (chain->nettype != m_wallet->nettype())
+            if (!cryptonote::bridge_chain_usable_on(*chain, m_wallet->nettype()))
             {
               fail_msg_writer() << tr("bridge chain ") << chain->name << "(" << chain_id << ")"
                                 << tr(" is not valid on this wallet's network. Supported: ")

@@ -350,6 +350,25 @@ namespace {
     EXPECT_EQ(testnet_list.find("ethereum("), std::string::npos);
     EXPECT_NE(mainnet_list.find("ethereum("), std::string::npos);
     EXPECT_EQ(mainnet_list.find("sepolia"), std::string::npos);
+
+    // A devnet also takes the test chains (a local devnet against BSC testnet), never a
+    // mainnet chain; the public networks keep only their own.
+    const auto* bsc_test = cryptonote::find_bridge_chain(97);
+    const auto* bsc = cryptonote::find_bridge_chain(56);
+    const auto* local = cryptonote::find_bridge_chain(31337);
+    ASSERT_NE(bsc_test, nullptr);
+    ASSERT_NE(bsc, nullptr);
+    ASSERT_NE(local, nullptr);
+    EXPECT_TRUE(cryptonote::bridge_chain_usable_on(*bsc_test, cryptonote::DEVNET));
+    EXPECT_TRUE(cryptonote::bridge_chain_usable_on(*local, cryptonote::DEVNET));
+    EXPECT_FALSE(cryptonote::bridge_chain_usable_on(*bsc, cryptonote::DEVNET));
+    EXPECT_TRUE(cryptonote::bridge_chain_usable_on(*bsc_test, cryptonote::TESTNET));
+    EXPECT_FALSE(cryptonote::bridge_chain_usable_on(*local, cryptonote::TESTNET));
+    EXPECT_FALSE(cryptonote::bridge_chain_usable_on(*bsc_test, cryptonote::MAINNET));
+    EXPECT_TRUE(cryptonote::bridge_chain_usable_on(*bsc, cryptonote::MAINNET));
+    const auto devnet_list = cryptonote::supported_bridge_chains_str(cryptonote::DEVNET);
+    EXPECT_NE(devnet_list.find("bsc-testnet(97)"), std::string::npos);
+    EXPECT_EQ(devnet_list.find("bsc(56)"), std::string::npos);
   }
 
   // Prints a DETERMINISTIC (tx_pubkey, view_secret, output_index, plaintext,

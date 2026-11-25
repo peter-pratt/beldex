@@ -3963,7 +3963,7 @@ namespace cryptonote::rpc {
                 "unsupported bridge_chain_ids[" + std::to_string(i) + "]: " +
                 std::to_string(req.bridge_chain_ids[i]) + ". Supported: " +
                 cryptonote::supported_bridge_chains_str(nettype)};
-          if (chain->nettype != nettype)
+          if (!cryptonote::bridge_chain_usable_on(*chain, nettype))
             throw rpc_error{ERROR_WRONG_PARAM,
                 "bridge_chain_ids[" + std::to_string(i) + "] (" + std::string(chain->name) +
                 ") is not valid on this daemon's network. Supported: " +

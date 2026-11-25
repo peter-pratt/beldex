@@ -580,6 +580,13 @@ inline constexpr const BridgeChain* find_bridge_chain(uint64_t chain_id)
   return nullptr;
 }
 
+// Whether `c` may be used on `nettype`. A devnet may also bridge to the public test chains
+// (e.g. BSC testnet 97), so a local Beldex devnet can be run against a real EVM test network.
+inline constexpr bool bridge_chain_usable_on(const BridgeChain& c, network_type nettype)
+{
+  return c.nettype == nettype || (nettype == network_type::DEVNET && c.nettype == network_type::TESTNET);
+}
+
 // Comma-separated "name(id)" list of the chains usable on `nettype`, for error
 // messages that tell the user what they *can* pick.
 inline std::string supported_bridge_chains_str(network_type nettype)
@@ -587,7 +594,7 @@ inline std::string supported_bridge_chains_str(network_type nettype)
   std::string out;
   for (const auto& c : SUPPORTED_BRIDGE_CHAINS)
   {
-    if (c.nettype != nettype) continue;
+    if (!bridge_chain_usable_on(c, nettype)) continue;
     if (!out.empty()) out += ", ";
     out += std::string(c.name) + "(" + std::to_string(c.chain_id) + ")";
   }

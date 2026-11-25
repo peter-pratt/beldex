@@ -3555,7 +3555,7 @@ namespace master_nodes
     if (nettype != cryptonote::network_type::FAKECHAIN)
     {
       const auto *chain = cryptonote::find_bridge_chain(ack.chain_id);
-      if (!chain || chain->nettype != nettype)
+      if (!chain || !cryptonote::bridge_chain_usable_on(*chain, nettype))
       {
         reason = "chain " + std::to_string(ack.chain_id) + " is not a bridge chain on this network";
         return false;

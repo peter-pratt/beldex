@@ -960,7 +960,7 @@ namespace tools
             throw wallet_rpc_error{error_code::WRONG_ADDRESS,
                 "unsupported bridge_chain_id: "s + std::to_string(it->bridge_chain_id) +
                 ". Supported: " + cryptonote::supported_bridge_chains_str(m_wallet->nettype())};
-          if (chain->nettype != m_wallet->nettype())
+          if (!cryptonote::bridge_chain_usable_on(*chain, m_wallet->nettype()))
             throw wallet_rpc_error{error_code::WRONG_ADDRESS,
                 "bridge_chain_id "s + std::to_string(it->bridge_chain_id) + " (" + std::string(chain->name) +
                 ") is not valid on this wallet's network. Supported: " +
