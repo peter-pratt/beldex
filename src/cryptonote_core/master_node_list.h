@@ -391,6 +391,27 @@ namespace master_nodes
     END_SERIALIZE()
   };
 
+  // HF23: the gateway takeover steps of a block that an earlier transaction of it made void. A
+  // block's transactions are all checked against the state before it, so a step can follow an op
+  // that ended its takeover or moved the descriptor it was signed for. The gateway ignores such a
+  // step (compute_gateway_changes), so the master node state must too. One per block.
+  class bridge_gateway_block_steps
+  {
+  public:
+    // Whether `tx`, the block's next transaction, is such a void step.
+    bool is_void(const cryptonote::transaction& tx);
+
+  private:
+    struct gateway_ops
+    {
+      bool descriptor_moved = false; // a naming is bound to the descriptor count
+      bool begun            = false; // a takeover begun in this block is running
+      bool log_moved        = false; // a begin is bound to the takeover step count
+      bool ended            = false; // a takeover running before this block has ended
+    };
+    std::unordered_map<crypto::public_key, gateway_ops> m_gateways;
+  };
+
   // HF23: a bridge seat paused by an absence report (tx_extra_bridge_absence): it is not drawn
   // for a committee, of an epoch or a standby round, at a height below `until_height`, unless
   // there are too few other seats. Its resume (tx_extra_bridge_resume) ends the pause early.

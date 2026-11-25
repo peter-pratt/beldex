@@ -3625,6 +3625,60 @@ namespace master_nodes
     return m_state.check_bridge_rotation_ack(ack, m_blockchain.nettype(), reason);
   }
 
+  bool bridge_gateway_block_steps::is_void(const cryptonote::transaction &tx)
+  {
+    const auto descriptor_op = [&](const crypto::public_key &gateway_id) {
+      auto &g            = m_gateways[gateway_id];
+      g.descriptor_moved = true;
+      g.ended            = true; // an owner's update or a re-point ends a running takeover
+      g.begun            = false;
+    };
+    size_t skip = 0;
+    cryptonote::tx_extra_gateway_descriptor_operation op{};
+    while (cryptonote::get_field_from_tx_extra(tx.extra, op, skip++))
+      descriptor_op(op.address_id);
+    skip = 0;
+    cryptonote::tx_extra_gateway_repoint repoint{};
+    while (cryptonote::get_field_from_tx_extra(tx.extra, repoint, skip++))
+      descriptor_op(repoint.gateway_id);
+    skip = 0;
+    cryptonote::tx_extra_gateway_freeze freeze{};
+    while (cryptonote::get_field_from_tx_extra(tx.extra, freeze, skip++))
+      if (freeze.freeze != 0)
+      {
+        auto &g = m_gateways[freeze.gateway_id];
+        g.ended = true;
+        g.begun = false;
+      }
+
+    // A standalone step is the only gateway content of its transaction.
+    cryptonote::tx_extra_gateway_takeover t{};
+    if (!cryptonote::get_field_from_tx_extra(tx.extra, t) || t.version < 1)
+      return false;
+    auto &g = m_gateways[t.gateway_id];
+    switch (t.action)
+    {
+      case cryptonote::gateway_takeover_action::begin:
+        if (!g.log_moved)
+          g.begun = g.log_moved = true;
+        return false;
+      case cryptonote::gateway_takeover_action::cancel:
+        g.ended = true;
+        return false;
+      case cryptonote::gateway_takeover_action::complete:
+        if (g.ended)
+          return true;
+        g.ended = g.descriptor_moved = true;
+        return false;
+      case cryptonote::gateway_takeover_action::name_standby:
+        if (g.descriptor_moved || g.begun)
+          return true;
+        g.descriptor_moved = true;
+        return false;
+      default: return false;
+    }
+  }
+
   bool master_node_list::state_t::process_bridge_gateway_owner_tx(cryptonote::network_type nettype,
                                                                   const cryptonote::transaction &tx)
   {
@@ -4019,6 +4073,7 @@ namespace master_nodes
 
     cryptonote::txtype max_tx_type     = cryptonote::transaction::get_max_type_for_hf(hf_version);
     cryptonote::txtype staking_tx_type = (max_tx_type < cryptonote::txtype::stake) ? cryptonote::txtype::standard : cryptonote::txtype::stake;
+    bridge_gateway_block_steps gateway_steps;
     for (uint32_t index = 0; index < txs.size(); ++index)
     {
       const cryptonote::transaction& tx = txs[index];
@@ -4074,7 +4129,7 @@ namespace master_nodes
 
       // HF23: a bridge-reserve gateway handed to a new owner key — the gateway's side of a
       // committee rotation (register / update ride their own tx types; a re-point any).
-      if (hf_version >= cryptonote::hf::hf23_bridge)
+      if (hf_version >= cryptonote::hf::hf23_bridge && !gateway_steps.is_void(tx))
       {
         process_bridge_gateway_owner_tx(nettype, tx);
         process_bridge_standby_liveness_tx(tx, block_height);

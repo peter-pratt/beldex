@@ -2786,6 +2786,180 @@ TEST(GatewayStandbyTakeover, the_owner_names_a_standby_with_a_standalone_step)
   EXPECT_EQ(blob_of(gw, db), before);
 }
 
+// A block's transactions are all checked against the state before it, so a step can follow, in one
+// block, an op that made it void. The gateway ignores it; the master node state must too, or the two
+// disagree on the gateway's owner and standby.
+TEST(GatewayStandbyTakeover, a_complete_after_the_takeover_ended_in_one_block_is_no_hand_over)
+{
+  for (const bool by_update : {false, true})
+  {
+    SCOPED_TRACE(by_update ? "ended by an owner's update" : "ended by the owner's cancel");
+    MemGatewayDB db;
+    const OwnerKeys owner = new_owner_keys(), standby = new_owner_keys();
+    const crypto::public_key gw = seed_with_standby(db, owner, standby);
+    const uint64_t wait = gateway_standby_takeover_blocks(NET_TO);
+    std::string reason;
+
+    master_node_list::state_t cur(nullptr);
+    tx_extra_gateway_descriptor_operation op{};
+    op.op_type = gateway_descriptor_op_type::register_address;
+    op.address_id = gw;
+    op.descriptor = current(db, gw);
+    transaction reg{};
+    add_gateway_descriptor_operation_to_tx_extra(reg.extra, op);
+    cur.process_bridge_gateway_owner_tx(NET_FC, reg);
+    const crypto::hash owner_before = cur.bridge_gateway_owners[0].owner;
+
+    db.chain_height = 900;
+    const auto begin = standalone_step(gw, gateway_takeover_action::begin, 0,
+                                       gateway_takeover_begin_message(NET_TO, gw, current(db, gw), 0), standby);
+    ASSERT_TRUE(append_gateways_from_transactions(db, {begin}, 900, true, &reason)) << reason;
+
+    db.chain_height = 900 + wait;
+    const auto end = by_update ? takeover_update(gw, current(db, gw), std::nullopt, owner) : standalone_cancel(gw, 900, owner);
+    const auto complete = standalone_step(gw, gateway_takeover_action::complete, 900,
+                                          gateway_takeover_complete_message(NET_TO, gw, 900), standby, standby.pub);
+    ASSERT_TRUE(tx_valid(db, end, reason)) << reason;
+    ASSERT_TRUE(tx_valid(db, complete, reason)) << reason;
+    ASSERT_TRUE(append_gateways_from_transactions(db, {end, complete}, 900 + wait, true, &reason)) << reason;
+    ASSERT_TRUE(current(db, gw).owner_key == gateway_owner_key_v{owner.pub}) << "the gateway kept its owner";
+
+    master_nodes::bridge_gateway_block_steps steps;
+    for (const auto& tx : {end, complete})
+      if (!steps.is_void(tx))
+        cur.process_bridge_gateway_owner_tx(NET_FC, tx);
+    EXPECT_EQ(cur.bridge_gateway_owners[0].owner, owner_before) << "the owner did not change";
+    EXPECT_EQ(observed_epoch(cur, BRIDGE_GATEWAY_CHAIN_ID), 0u) << "no hand-over to count toward a bond's release";
+  }
+}
+
+TEST(GatewayStandbyTakeover, a_naming_after_the_hand_over_in_one_block_names_no_standby)
+{
+  MemGatewayDB db;
+  const OwnerKeys owner = new_owner_keys(), standby = new_owner_keys(), next_owner = new_owner_keys();
+  const crypto::public_key gw = seed_with_standby(db, owner, standby);
+  std::string reason;
+  crypto::eddsa_public_key named; crypto::eddsa_secret_key sk;
+  crypto::generate_eddsa_keypair(named, sk);
+
+  master_node_list::state_t cur(nullptr);
+  tx_extra_gateway_descriptor_operation op{};
+  op.op_type = gateway_descriptor_op_type::register_address;
+  op.address_id = gw;
+  op.descriptor = current(db, gw);
+  transaction reg{};
+  add_gateway_descriptor_operation_to_tx_extra(reg.extra, op);
+  cur.process_bridge_gateway_owner_tx(NET_FC, reg);
+
+  db.chain_height = 1100;
+  auto d = current(db, gw);
+  d.owner_key = next_owner.pub;
+  d.has_standby = 0;
+  d.standby_owner = gateway_owner_key_v{};
+  const auto hand_over = takeover_update(gw, d, std::nullopt, owner);
+  transaction naming{};
+  naming.version = txversion::v4_tx_types;
+  naming.type = txtype::bridge_registration;
+  naming.vin.push_back(txin_gen{0});
+  tx_extra_gateway_takeover step{};
+  step.version = 1; step.gateway_id = gw; step.action = gateway_takeover_action::name_standby;
+  step.started_height = 1; step.new_owner = named;
+  crypto::signature sig;
+  crypto::generate_signature(gateway_standby_name_message(NET_TO, gw, 1, named), owner.pub, owner.sec, sig);
+  step.sig = sig;
+  ASSERT_TRUE(add_gateway_takeover_to_tx_extra(naming.extra, step));
+  ASSERT_TRUE(tx_valid(db, hand_over, reason)) << reason;
+  ASSERT_TRUE(tx_valid(db, naming, reason)) << reason;
+  ASSERT_TRUE(append_gateways_from_transactions(db, {hand_over, naming}, 1100, true, &reason)) << reason;
+  ASSERT_EQ(current(db, gw).has_standby, 0) << "the gateway has no standby";
+
+  master_nodes::bridge_gateway_block_steps steps;
+  for (const auto& tx : {hand_over, naming})
+    if (!steps.is_void(tx))
+    {
+      cur.process_bridge_gateway_owner_tx(NET_FC, tx);
+      cur.process_bridge_standby_liveness_tx(tx, 1100);
+    }
+  EXPECT_TRUE(cur.bridge_standby_liveness.empty()) << "a standby the gateway does not have";
+}
+
+// Every block of up to four gateway ops that are each valid before it: a complete or a naming is
+// void exactly when the gateway ignored it.
+TEST(GatewayStandbyTakeover, a_step_is_void_exactly_when_the_gateway_ignores_it)
+{
+  size_t steps_applied = 0, steps_ignored = 0;
+  for (const bool running : {false, true})
+  {
+    const OwnerKeys owner = new_owner_keys(), standby = new_owner_keys(), fresh = new_owner_keys();
+    const uint64_t wait = gateway_standby_takeover_blocks(NET_TO), height = 900 + wait;
+    MemGatewayDB base;
+    const crypto::public_key gw = seed_with_standby(base, owner, standby);
+    std::string reason;
+    const auto begin_step = [&](uint64_t count) {
+      return standalone_step(gw, gateway_takeover_action::begin, count,
+                             gateway_takeover_begin_message(NET_TO, gw, current(base, gw), count), standby);
+    };
+    if (running)
+      ASSERT_TRUE(append_gateways_from_transactions(base, {begin_step(0)}, 900, true, &reason)) << reason;
+    base.chain_height = height;
+
+    auto handed = current(base, gw);
+    handed.owner_key = fresh.pub; handed.has_standby = 0; handed.standby_owner = gateway_owner_key_v{};
+    std::vector<transaction> ops = {
+        takeover_update(gw, current(base, gw), std::nullopt, owner),
+        takeover_update(gw, handed, std::nullopt, owner)};
+    for (auto a : {gateway_takeover_action::begin, gateway_takeover_action::complete})
+    {
+      auto d = current(base, gw);
+      if (a == gateway_takeover_action::complete)
+      { d.owner_key = standby.pub; d.has_standby = 0; d.standby_owner = gateway_owner_key_v{}; }
+      ops.push_back(takeover_update(gw, d, a, standby));
+    }
+    ops.push_back(begin_step(0));
+    ops.push_back(standalone_cancel(gw, 900, owner));
+    ops.push_back(standalone_step(gw, gateway_takeover_action::complete, 900,
+                                  gateway_takeover_complete_message(NET_TO, gw, 900), standby, standby.pub));
+    ops.push_back(standalone_step(gw, gateway_takeover_action::name_standby, 1,
+                                  gateway_standby_name_message(NET_TO, gw, 1, fresh.pub), owner, fresh.pub));
+    ops.erase(std::remove_if(ops.begin(), ops.end(), [&](const transaction& tx) { return !tx_valid(base, tx, reason); }),
+              ops.end());
+    // Governance ops carry checkpoint evidence this test does not build; they may land any time.
+    ops.push_back(make_freeze_tx(gw, true, 0));
+    ops.push_back(make_freeze_tx(gw, false, 0));
+    ops.push_back(make_repoint_tx(gw, fresh.pub, 0));
+    ASSERT_EQ(ops.size(), 8u);
+
+    const size_t n = ops.size();
+    for (size_t code = 0; code < n * n * n * n; ++code)
+    {
+      MemGatewayDB db;
+      gateway_account_data acct;
+      ASSERT_TRUE(load_gateway_account(base, gw, acct));
+      store_gateway_account(db, gw, acct);
+      db.chain_height = height;
+      master_nodes::bridge_gateway_block_steps steps;
+      size_t c = code;
+      for (int i = 0; i < 4; ++i, c /= n)
+      {
+        transaction tx = ops[c % n];
+        tx.vin.front() = txin_gen{static_cast<uint64_t>(i + 1)}; // each its own transaction
+        const std::string before = blob_of(gw, db);
+        ASSERT_TRUE(append_gateways_from_transactions(db, {tx}, height, true, &reason)) << reason;
+        const bool ignored = blob_of(gw, db) == before;
+        const bool is_void = steps.is_void(tx);
+        tx_extra_gateway_takeover t{};
+        const bool step = get_field_from_tx_extra(tx.extra, t) && t.version >= 1
+                          && (t.action == gateway_takeover_action::complete || t.action == gateway_takeover_action::name_standby);
+        ASSERT_EQ(is_void, step && ignored) << "running " << running << " code " << code << " op " << i;
+        if (step)
+          ++(ignored ? steps_ignored : steps_applied);
+      }
+    }
+  }
+  EXPECT_GT(steps_applied, 0u);
+  EXPECT_GT(steps_ignored, 0u);
+}
+
 // Key attestations: each committee member says, in its own tx, that its committee generated a
 // key; the key is attested once the epoch's threshold have.
 namespace
