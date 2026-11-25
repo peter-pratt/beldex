@@ -148,6 +148,15 @@ impl FrostSignDriver {
         self.signature
     }
 
+    /// The signers whose round-1 commitments have not arrived yet.
+    pub fn missing_commitments(&self) -> Vec<u16> {
+        self.signer_index_set
+            .iter()
+            .copied()
+            .filter(|&i| id_of(i).map_or(true, |id| !self.commitments.contains_key(&id)))
+            .collect()
+    }
+
     /// Ingest one authenticated inbound frame; return any frames to send next.
     pub fn on_wire(&mut self, msg: &WireMsg) -> Result<Vec<Outbound>, DriverError> {
         if msg.leg != Leg::Pgw {
@@ -311,9 +320,20 @@ where
         rng,
     )?;
     let deadline = Instant::now() + timeout;
+    // Every signer sends its commitments as soon as it enters the round, so one whose
+    // commitments have not come by now is not in this round (signing another duty, or
+    // down). Stop and name it, as the Pevm connection barrier does, instead of holding
+    // this node's loop for the whole timeout while the others move on without it.
+    let commit_deadline = Instant::now() + timeout.min(Duration::from_secs(60));
     send_all(transport, first, signers, self_index, deadline)?;
 
     while !driver.is_complete() {
+        if Instant::now() >= commit_deadline {
+            let missing = driver.missing_commitments();
+            if !missing.is_empty() {
+                return Err(DriverError::Protocol(format!("no commitments from signers {missing:?}")));
+            }
+        }
         if Instant::now() >= deadline {
             return Err(DriverError::Timeout);
         }
@@ -659,6 +679,25 @@ mod tests {
         match &results[0] {
             Err(DriverError::Undelivered(why)) => assert!(why.contains("peer 1"), "{why}"),
             other => panic!("expected Undelivered naming peer 1, got {other:?}"),
+        }
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// A signer that is reachable but never enters the round (it is signing another duty)
+    /// is named once the commitment window ends, instead of an anonymous timeout.
+    #[test]
+    fn a_signer_busy_elsewhere_stops_the_round_by_name() {
+        ensure_init().unwrap();
+        let c = committee(3, 2);
+        let (key_packages, pubkey_package, _) = dkg_key_material(&c, 3);
+        let mut ep = LossyEndpoint { mesh: LossyMesh::new(3, BTreeMap::new()), me: 0 };
+        let mut rng = rand::rngs::OsRng;
+        let kp = key_packages[&1u16.try_into().unwrap()].clone();
+        let started = std::time::Instant::now();
+        let r = run_sign_over_transport(&c, 0, &[0, 1], kp, pubkey_package, [0x5a; 32], 0, &mut ep, &mut rng, Duration::from_secs(2));
+        match r {
+            Err(DriverError::Protocol(why)) => assert!(why.contains("[1]"), "{why}"),
+            other => panic!("expected Protocol naming signer 1, got {other:?}"),
         }
         assert!(started.elapsed() < Duration::from_secs(10));
     }
