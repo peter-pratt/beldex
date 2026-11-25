@@ -204,10 +204,23 @@ impl Session {
         payload_hash: [u8; 32],
         self_index: usize,
     ) -> Result<Session, SessionError> {
+        Self::start_at(committee, leg, payload, payload_hash, self_index, 0)
+    }
+
+    /// [`Session::start`] with the attempts numbered from `attempt`, which also picks the
+    /// order of leaders. Every member must start at the same number.
+    pub fn start_at(
+        committee: &CommitteeView,
+        leg: Leg,
+        payload: Vec<u8>,
+        payload_hash: [u8; 32],
+        self_index: usize,
+        attempt: u32,
+    ) -> Result<Session, SessionError> {
         if self_index >= committee.members.len() {
             return Err(SessionError::UnknownMember);
         }
-        let id = SessionId { leg, epoch: committee.epoch, payload_hash, attempt: 0 };
+        let id = SessionId { leg, epoch: committee.epoch, payload_hash, attempt };
         let excluded = BTreeSet::new();
         let leader = Self::pick_leader(committee.members.len(), &id, &excluded)
             .ok_or(SessionError::Terminal(Stage::Aborted))?;

@@ -278,8 +278,11 @@ where
 /// every requeue, because each cycle is the same length, and nothing pulls them back together:
 /// six holders settled three, two and one attempts apart, none reached the threshold of four,
 /// and a mint looped for half an hour. Opening only on a boundary starts every node's cycle
-/// together, each time. A boundary must come less often than a whole cycle, or a node that
-/// opened one boundary late would still be running at the next and stay late.
+/// together, each time. A cycle that runs into the next boundary starts over there: a step takes
+/// as long as its chain reads, so no boundary can be sure to come after every node's cycle, and
+/// two groups of three that each sat out the other's boundary never met again (seen on BSC
+/// testnet). Attempts are numbered from the boundary, so a message of an earlier cycle is not
+/// taken for this one's, and the leaders come in a new order each time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpenGate {
     every_blocks: u64,
@@ -305,6 +308,11 @@ impl OpenGate {
         self.height = Some(self.height.map_or(height, |h| h.max(height)));
     }
 
+    /// True while a boundary has passed that `crossed` has not reported yet.
+    fn due(&self) -> bool {
+        self.height.zip(self.boundary).is_some_and(|(h, b)| h / self.every_blocks > b)
+    }
+
     /// True once per boundary crossed. The first height seen only sets the starting point:
     /// a node that has just started waits for the next boundary like everyone else.
     fn crossed(&mut self) -> bool {
@@ -313,6 +321,12 @@ impl OpenGate {
         let crossed = self.boundary.is_some_and(|b| boundary > b);
         self.boundary = Some(boundary);
         crossed
+    }
+
+    /// The number of the first attempt at the boundary last crossed. A cycle has fewer
+    /// attempts than the committee has members, so no two boundaries share a number.
+    fn first_attempt(&self, committee_size: usize) -> u32 {
+        (self.boundary.unwrap_or(0) * committee_size as u64) as u32
     }
 }
 
@@ -576,8 +590,26 @@ where
     // ---- 2) open sessions for ready duties ---------------------------------
 
     fn open_ready(&mut self, orch: &mut Orchestrator, report: &mut StepReport) {
-        if self.open_gate.as_mut().is_some_and(|g| !g.crossed()) {
-            return;
+        let mut first_attempt = 0;
+        if let Some(g) = self.open_gate.as_mut() {
+            // A member that has just said it runs a round next may not leave it yet.
+            if g.boundary.is_none() {
+                g.crossed();
+            }
+            if !g.due() || Self::word_out(&self.ready, self.self_index, self.steps).is_some() {
+                return;
+            }
+            g.crossed();
+            first_attempt = g.first_attempt(self.committee.size());
+            // What is still unsigned starts over with everyone else (see [`OpenGate`]).
+            self.live.retain(|_, l| {
+                let keep = l.signature.is_some();
+                if !keep {
+                    orch.requeue(&l.duty.key());
+                    report.requeued += 1;
+                }
+                keep
+            });
         }
         let ready: Vec<Duty> = orch.ready().into_iter().cloned().collect();
         for duty in ready {
@@ -605,12 +637,13 @@ where
             }
             // payload is filled by the leader at propose time; the engine only needs the
             // coordination key (payload_hash = sk) to agree on identity + leader.
-            let Ok(session) = Session::start(
+            let Ok(session) = Session::start_at(
                 &self.committee,
                 duty.leg(),
                 Vec::new(),
                 sk,
                 self.self_index as usize,
+                first_attempt,
             ) else {
                 continue; // below threshold — leave Pending, retry next epoch/committee
             };
@@ -634,6 +667,11 @@ where
             );
             report.opened += 1;
         }
+    }
+
+    /// The round this member said it runs next, while its signers may still act on that.
+    fn word_out(ready: &BTreeMap<u16, ReadyWord>, me: u16, steps: u64) -> Option<[u8; 32]> {
+        ready.get(&me).filter(|w| w.step + READY_STEPS >= steps).map(|w| w.session)
     }
 
     // ---- 3) drive every live session ---------------------------------------
@@ -685,7 +723,10 @@ where
         let mut turn = next.map(|r| r.0);
         if next.is_none() {
             next = runnable.first();
-            if let Some(r) = next {
+            // No new word for an attempt this node is about to leave: it leaves once the last
+            // one is too old for the others to start on.
+            let leaving = self.open_gate.as_ref().is_some_and(OpenGate::due);
+            if let Some(r) = next.filter(|r| !leaving && r.3 < self.stage_timeout_ticks) {
                 let word = ReadyWord { session: r.0, attempt: r.1, step: self.steps };
                 self.ready.insert(me, word);
                 let m = Self::msg_for(&self.live[&r.0].session, me, SessionMsg::Ready);
@@ -702,6 +743,7 @@ where
             self.ready.retain(|_, w| w.session != sk);
         }
 
+        let word_out = Self::word_out(&self.ready, me, self.steps);
         for (sk, live) in self.live.iter_mut() {
             // Reset per-attempt local state after an engine retry (fresh leader, re-verify).
             // Idempotent with the pump-side sync — this catches retries that happened with
@@ -844,6 +886,7 @@ where
                     live.ticks_in_stage += 1;
                 }
                 if live.ticks_in_stage >= self.stage_timeout_ticks
+                    && word_out != Some(*sk)
                     && !live.session.stage().is_terminal()
                 {
                     if live.signature.is_some() {
@@ -2106,5 +2149,49 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Steps made slow by their chain reads: a cycle of attempts ends after the next boundary.
+    /// Members that once fell out of step (a duty seen late, a round that failed) stayed so,
+    /// two groups of three each sitting out the other's boundary, and the duty never finished.
+    #[test]
+    fn members_out_of_step_meet_at_the_next_boundary_however_slow_a_step_is() {
+        let slow = SimConfig { base_ms: 3_000, work_ms: 3_000, ..SIM };
+        let cases = [
+            ("in step", slow),
+            ("uneven steps", SimConfig { base_ms: 1_000, work_ms: 20_000, ..SIM }),
+            ("duties seen apart", SimConfig { seen_ms: 120_000, ..slow }),
+            ("started apart", SimConfig { start_ms: 60_000, ..slow }),
+            ("one stops", SimConfig { dies: 0b10, dies_ms: 102_000, ..slow }),
+            ("two down", SimConfig { dead: 0b1010, ..slow }),
+        ];
+        for (name, cfg) in cases {
+            for duties in [1, 2, 4] {
+                for seed in 1..=30 {
+                    let r = simulate(seed, SimConfig { duties, ..cfg });
+                    assert_eq!(r.landed_ms.len(), duties, "{name}, duties {duties} seed {seed}: {:?}", r.log);
+                    // A member leaves a round it said it would run only once nobody can start on
+                    // its word, so only one that stops in a round fails it for the others.
+                    if cfg.dies == 0 {
+                        assert_eq!(r.failed_rounds, 0, "{name}, duties {duties} seed {seed}: {:?}", r.log);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn attempts_are_numbered_from_the_boundary() {
+        let mut g = OpenGate::new(3);
+        assert_eq!(g.first_attempt(6), 0);
+        g.observe(100);
+        assert!(!g.due(), "the first height only sets the starting point");
+        g.crossed();
+        assert!(!g.due());
+        g.observe(102);
+        assert!(g.due());
+        g.crossed();
+        assert!(!g.due());
+        assert_eq!(g.first_attempt(6), 34 * 6, "the same on every node, and at least a cycle apart");
     }
 }
