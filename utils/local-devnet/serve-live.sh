@@ -182,11 +182,15 @@ if [ -z "${WBDX_IMPLEMENTATION:-}" ] || [ -z "${WBDX_IMPLEMENTATION_CODEHASH:-}"
   WBDX_IMPLEMENTATION_CODEHASH="${WBDX_IMPLEMENTATION_CODEHASH:-$(cast keccak "$(cast code "$WBDX_IMPLEMENTATION" --rpc-url "$EVM_RPC")")}"
 fi
 echo "  wBDX implementation pin: $WBDX_IMPLEMENTATION (code $WBDX_IMPLEMENTATION_CODEHASH)"
+# A real chain (BSC testnet): EVM_DEPTH_ONLY_FINALITY=0, so burns settle on its own
+# `finalized` block, and EVM_CONFIRMATIONS as its deployment says (15 on BSC).
+EVM_CONFIRMATIONS="${EVM_CONFIRMATIONS:-1}"
+EVM_DEPTH_ONLY_FINALITY="${EVM_DEPTH_ONLY_FINALITY:-1}"
 EVM_CHAINS=$(cat <<EOF
-[{"chain_id":${CHAIN_ID},"rpc":"${EVM_RPC}","contract":"${WBDX}","confirmations":1,
+[{"chain_id":${CHAIN_ID},"rpc":"${EVM_RPC}","contract":"${WBDX}","confirmations":${EVM_CONFIRMATIONS},
   "per_epoch_cap":"${WINDOW_MINT_CAP}","per_tx_max":"${PER_TX_MAX}",
   "implementation":"${WBDX_IMPLEMENTATION}","implementation_codehash":"${WBDX_IMPLEMENTATION_CODEHASH}",
-  "start_block":${EVM_START_BLOCK},"depth_only_finality":true}]
+  "start_block":${EVM_START_BLOCK}$( [ "$EVM_DEPTH_ONLY_FINALITY" = 1 ] && echo ',"depth_only_finality":true' )}]
 EOF
 )
 
@@ -361,7 +365,8 @@ fi
   for v in GATEWAY_ID VIEW_SECRET RELEASE_GATEWAY WBDX EVM_RPC CHAIN_ID NODES THRESHOLD \
            RELEASE_FEE RELAY_CMD RELAY_NODES RELAY_STAGGER_MS START_HEIGHT POLL_SECS \
            BELDEX_CONFIRMATIONS SIGN_SIGNERS EVM_START_BLOCK \
-           PER_TX_MAX WINDOW_MINT_CAP WBDX_IMPLEMENTATION WBDX_IMPLEMENTATION_CODEHASH; do
+           PER_TX_MAX WINDOW_MINT_CAP WBDX_IMPLEMENTATION WBDX_IMPLEMENTATION_CODEHASH \
+           EVM_CONFIRMATIONS EVM_DEPTH_ONLY_FINALITY; do
     printf '%s=%q\n' "$v" "${!v}"
   done
   printf 'ACK_WALLET_RPC=%q\nHANDOVER_BUILDER=%q\nMESH_PORT_BASE=%q\nSHARE_SUBDIR=%q\nSTAGE_TIMEOUT_TICKS=%q\n' \
