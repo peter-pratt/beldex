@@ -140,8 +140,8 @@ Next, for seat $seat:
   2. Start the seat's fee wallet (beldex-wallet-rpc --rpc-login user:password --rpc-bind-ip 127.0.0.1),
      fund it with a little BDX, and put user:password in $ETC/bridge-fee-wallet-$seat.login
      (owner $USER_NAME, mode 600).
-  3. Open the mesh ports to the other seats: 6000-6299 (live), 7000-7299 (key making),
-     8000-8299 (standby).
+  3. Open the mesh ports to the other seats: 6000-6299 (live), 7000-7399 (key making:
+     the DKG on 7000/7100, the activation signature on 7300), 8000-8299 (standby).
   4. sudo $0 check $seat
   5. sudo systemctl enable --now beldex-bridge-serve@$seat beldex-bridge-dkg@$seat beldex-bridge-standby@$seat
 EOF

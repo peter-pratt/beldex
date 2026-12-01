@@ -110,7 +110,8 @@ Expect `WrappedBDX proxy : 0x…`, `0x1` four times, `currentSigner` = `PEVM`, `
 - deploys with the guardian (anvil account #9);
 - sets the redemption minimum, network 2 (devnet), the 0.1 BDX fee, and a 600 s takeover delay;
 - uses a `rotateTimelock` of 600 s;
-- appends `WBDX` and `EVM_START_BLOCK` to `bridge.env`.
+- appends `WBDX`, `EVM_START_BLOCK`, `PER_TX_MAX`, `WINDOW_MINT_CAP` and `RELEASE_FEE` to `bridge.env`, so the signers start with the deployed caps and fee;
+- stops with an error if any setting fails to land, and refuses the default anvil key on any chain other than anvil (31337).
 
 The old `deploy_anvil.sh` fails on today's `Deploy.s.sol`: it sets no `GUARDIAN`.
 
