@@ -3431,7 +3431,9 @@ bool Blockchain::check_tx_inputs(transaction& tx, tx_verification_context &tvc, 
   if (hf_version >= feature::GATEWAY_ADDRESSES)
   {
     auto resolve_quorum = [this](uint64_t height, std::vector<crypto::public_key>& validators) -> bool {
-      auto q = m_master_node_list.get_quorum(master_nodes::quorum_type::checkpointing, height, /*include_old=*/true);
+      // Consensus: only the quorum states every node keeps, never the optional
+      // --store-quorum-history archive, or nodes would disagree on old evidence.
+      auto q = m_master_node_list.get_quorum(master_nodes::quorum_type::checkpointing, height, /*include_old=*/false);
       if (!q) return false;
       validators = q->validators;
       return !validators.empty();
@@ -3524,10 +3526,14 @@ bool Blockchain::check_tx_inputs(transaction& tx, tx_verification_context &tvc, 
       std::vector<crypto::ed25519_public_key> signer_keys;
       size_t threshold = 0;
       std::string slash_reason;
-      const bool known = slash.version >= 2
+      const bool recent = slash.version >= 2
+          || master_nodes::bridge_epoch_recent_enough(slash.epoch, m_db->height(), m_nettype, slash_reason);
+      const bool known = recent && (slash.version >= 2
           ? m_master_node_list.get_bridge_round_committee(slash.round_height, members, signer_keys, threshold)
-          : m_master_node_list.get_bridge_committee(epoch_height, members, signer_keys, threshold);
-      if (!known)
+          : m_master_node_list.get_bridge_committee(epoch_height, members, signer_keys, threshold));
+      if (!recent)
+        { /* reason set by the window check */ }
+      else if (!known)
         slash_reason = "no bridge committee for epoch " + std::to_string(slash.epoch) + " (standby round "
                        + std::to_string(slash.round_height) + ")";
       else if (!cryptonote::verify_bridge_slash_evidence(slash, signer_keys, threshold, m_nettype, slash_reason))
@@ -3559,10 +3565,14 @@ bool Blockchain::check_tx_inputs(transaction& tx, tx_verification_context &tvc, 
       std::vector<crypto::ed25519_public_key> signer_keys;
       size_t threshold = 0;
       std::string ack_reason;
-      const bool known = ack.version >= tx_extra_bridge_rotation_ack::ROUND_VERSION
+      const bool recent = ack.version >= tx_extra_bridge_rotation_ack::ROUND_VERSION
+          || master_nodes::bridge_epoch_recent_enough(ack.epoch, m_db->height(), m_nettype, ack_reason);
+      const bool known = recent && (ack.version >= tx_extra_bridge_rotation_ack::ROUND_VERSION
           ? m_master_node_list.get_bridge_round_committee(ack.round_height, members, signer_keys, threshold, /*attested_only=*/true)
-          : m_master_node_list.get_bridge_committee(epoch_height, members, signer_keys, threshold);
-      if (!known)
+          : m_master_node_list.get_bridge_committee(epoch_height, members, signer_keys, threshold));
+      if (!recent)
+        { /* reason set by the window check */ }
+      else if (!known)
         ack_reason = "no bridge committee for epoch " + std::to_string(ack.epoch) + " (standby round "
                      + std::to_string(ack.round_height) + ")";
       else if (!cryptonote::verify_bridge_rotation_evidence(ack, signer_keys, threshold, m_nettype, ack_reason))
@@ -3596,6 +3606,8 @@ bool Blockchain::check_tx_inputs(transaction& tx, tx_verification_context &tvc, 
         m_master_node_list.check_bridge_standby_checkin(att, members, signer_keys, att_reason);
       else if (att.version >= 1)
         m_master_node_list.check_bridge_standby_attestation(att, members, signer_keys, att_reason);
+      else if (!master_nodes::bridge_epoch_recent_enough(att.epoch, m_db->height(), m_nettype, att_reason))
+        { /* reason set by the window check */ }
       else if (!m_master_node_list.get_bridge_committee(epoch_height, members, signer_keys, threshold))
         att_reason = "no bridge committee for epoch " + std::to_string(att.epoch);
       if (!att_reason.empty())

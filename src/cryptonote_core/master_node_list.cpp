@@ -74,11 +74,27 @@ using cryptonote::hf;
 namespace master_nodes
 {
   size_t constexpr STORE_LONG_TERM_STATE_INTERVAL = 10000;
-  // HF23: how many bridge epochs a committee stays resolvable after its state leaves the
-  // short-term history. Rotation acks, slash reports, the mint bus and a restarting signer
-  // all look up the committee of an epoch that may have started many hours earlier, and the
-  // short-term history (12h) is shorter than one mainnet epoch (24h).
-  uint64_t constexpr BRIDGE_COMMITTEE_HISTORY_EPOCHS = 7;
+  // BRIDGE_COMMITTEE_HISTORY_EPOCHS lives in master_node_list.h, next to the consensus window
+  // it bounds (BRIDGE_COMMITTEE_CONSENSUS_EPOCHS).
+
+  bool bridge_epoch_recent_enough(uint64_t epoch, uint64_t height, cryptonote::network_type nettype, std::string& reason)
+  {
+    const uint64_t epoch_blocks = cryptonote::bridge_epoch_blocks(nettype);
+    const uint64_t current_epoch = epoch_blocks ? height / epoch_blocks : 0;
+    if (epoch > current_epoch)
+    {
+      reason = "names epoch " + std::to_string(epoch) + ", after the current epoch " + std::to_string(current_epoch);
+      return false;
+    }
+    if (current_epoch - epoch > BRIDGE_COMMITTEE_CONSENSUS_EPOCHS)
+    {
+      reason = "names epoch " + std::to_string(epoch) + ", more than " + std::to_string(BRIDGE_COMMITTEE_CONSENSUS_EPOCHS)
+             + " epochs before the current epoch " + std::to_string(current_epoch)
+             + "; not every node keeps that committee, so no node may judge it";
+      return false;
+    }
+    return true;
+  }
 
   constexpr auto X25519_MAP_PRUNING_INTERVAL = 5min;
   constexpr auto X25519_MAP_PRUNING_LAG = 24h;
@@ -198,9 +214,10 @@ namespace master_nodes
   bool master_node_list::get_bridge_committee(uint64_t epoch_height,
                                               std::vector<crypto::public_key> &members,
                                               std::vector<crypto::ed25519_public_key> &signer_keys,
-                                              size_t &threshold) const
+                                              size_t &threshold,
+                                              bool include_old) const
   {
-    auto q = get_quorum(quorum_type::bridge, epoch_height, /*include_old=*/true);
+    auto q = get_quorum(quorum_type::bridge, epoch_height, include_old);
     if (!q || q->validators.empty())
       return false;
 

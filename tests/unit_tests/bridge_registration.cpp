@@ -221,3 +221,48 @@ TEST(BridgeRegistration, bond_baseline_covers_the_gateway_key)
     }
   EXPECT_TRUE(saw_gateway) << "the gateway must gate the bond alongside the wBDX chains";
 }
+
+// --- G1-8: the committee epochs a transaction may name are the ones every node keeps ----
+// A node without --store-quorum-history keeps a bridge committee for the short-term history
+// plus BRIDGE_COMMITTEE_HISTORY_EPOCHS epochs. Consensus must not look further back, or a
+// history node and a plain node judge the same slash/ack/attestation differently.
+TEST(BridgeRegistration, committee_epoch_window_is_what_every_node_keeps)
+{
+  EXPECT_LT(master_nodes::BRIDGE_COMMITTEE_CONSENSUS_EPOCHS, master_nodes::BRIDGE_COMMITTEE_HISTORY_EPOCHS);
+
+  for (auto nettype : {network_type::MAINNET, network_type::TESTNET, network_type::DEVNET})
+  {
+    const uint64_t E = bridge_epoch_blocks(nettype);
+    const uint64_t W = master_nodes::BRIDGE_COMMITTEE_CONSENSUS_EPOCHS;
+    const uint64_t current = 20;
+    std::string reason;
+
+    // Anywhere inside the current epoch: the current epoch and the W before it are allowed.
+    for (uint64_t height : {current * E, current * E + E / 2, current * E + E - 1})
+    {
+      for (uint64_t epoch = current - W; epoch <= current; ++epoch)
+      {
+        reason.clear();
+        EXPECT_TRUE(master_nodes::bridge_epoch_recent_enough(epoch, height, nettype, reason))
+            << "epoch " << epoch << " at height " << height << ": " << reason;
+        EXPECT_TRUE(reason.empty());
+      }
+      reason.clear();
+      EXPECT_FALSE(master_nodes::bridge_epoch_recent_enough(current - W - 1, height, nettype, reason))
+          << "one epoch past the window must be refused at height " << height;
+      EXPECT_NE(reason.find("not every node keeps"), std::string::npos) << reason;
+
+      reason.clear();
+      EXPECT_FALSE(master_nodes::bridge_epoch_recent_enough(current + 1, height, nettype, reason))
+          << "a future epoch must be refused";
+      EXPECT_NE(reason.find("after the current epoch"), std::string::npos) << reason;
+    }
+
+    // Near genesis there is nothing to underflow: epoch 0 is fine in the first epochs.
+    for (uint64_t height : {uint64_t{0}, uint64_t{1}, E - 1, E * W})
+    {
+      reason.clear();
+      EXPECT_TRUE(master_nodes::bridge_epoch_recent_enough(0, height, nettype, reason)) << reason;
+    }
+  }
+}

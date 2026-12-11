@@ -1129,7 +1129,8 @@ void omq_rpc::on_bridge_mint_payload(oxenmq::Message& m)
     std::vector<crypto::public_key> members;
     std::vector<crypto::ed25519_public_key> signer_keys;
     size_t threshold = 0;
-    bool authentic = core_.get_master_node_list().get_bridge_committee(epoch_height, members, signer_keys, threshold)
+    // Informational (bus authenticity), not consensus: a history node may use its archive.
+    bool authentic = core_.get_master_node_list().get_bridge_committee(epoch_height, members, signer_keys, threshold, /*include_old=*/true)
                      && publisher_index < signer_keys.size() && verifies(signer_keys[publisher_index]);
     if (!authentic && publisher_mn)
       for (const auto& e : core_.get_master_node_list_state({*publisher_mn}))

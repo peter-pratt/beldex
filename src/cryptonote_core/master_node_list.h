@@ -59,6 +59,26 @@ namespace master_nodes
 {
   constexpr uint64_t INVALID_HEIGHT = static_cast<uint64_t>(-1);
 
+  // HF23: how many bridge epochs a committee stays resolvable after its state leaves the
+  // short-term history. Rotation acks, slash reports, the mint bus and a restarting signer
+  // all look up the committee of an epoch that may have started many hours earlier, and the
+  // short-term history (12h) is shorter than one mainnet epoch (24h).
+  inline constexpr uint64_t BRIDGE_COMMITTEE_HISTORY_EPOCHS = 7;
+
+  // HF23: the oldest committee epoch a transaction may name, counted back from the epoch the
+  // transaction is checked in. Every node keeps a committee at least this long (the archive
+  // keeps BRIDGE_COMMITTEE_HISTORY_EPOCHS behind the short-term history), so every node can
+  // judge such a transaction, whatever its --store-quorum-history setting. A transaction
+  // naming an older epoch is refused by every node alike.
+  inline constexpr uint64_t BRIDGE_COMMITTEE_CONSENSUS_EPOCHS = BRIDGE_COMMITTEE_HISTORY_EPOCHS - 1;
+  static_assert(BRIDGE_COMMITTEE_CONSENSUS_EPOCHS >= 1 && BRIDGE_COMMITTEE_CONSENSUS_EPOCHS < BRIDGE_COMMITTEE_HISTORY_EPOCHS,
+                "the consensus window must stay inside the committee history every node keeps");
+
+  // Whether a transaction checked at `height` (the height of the block it would be in) may name
+  // committee `epoch`: no more than BRIDGE_COMMITTEE_CONSENSUS_EPOCHS before the current epoch,
+  // and not after it. Sets `reason` when it may not.
+  bool bridge_epoch_recent_enough(uint64_t epoch, uint64_t height, cryptonote::network_type nettype, std::string& reason);
+
   struct checkpoint_participation_entry
   {
     uint64_t height = INVALID_HEIGHT;
@@ -944,11 +964,15 @@ namespace master_nodes
     /// rather than failing the whole lookup: a zero ed25519 key is a small-order
     /// point that libsodium rejects, so such a member simply cannot be counted as an
     /// accuser, while the rest of the historical committee stays verifiable.
+    /// include_old: also look in the optional quorum history that only nodes started with
+    /// --store-quorum-history keep. Never for consensus: nodes with and without that history
+    /// would then judge the same transaction differently. Informational lookups only.
     /// return: false if that height's bridge quorum is not available (pruned/absent).
     bool get_bridge_committee(uint64_t epoch_height,
                               std::vector<crypto::public_key>& members,
                               std::vector<crypto::ed25519_public_key>& signer_keys,
-                              size_t& threshold) const;
+                              size_t& threshold,
+                              bool include_old = false) const;
 
     size_t get_master_node_count() const;
     std::vector<master_node_pubkey_info> get_master_node_list_state(const std::vector<crypto::public_key> &master_node_pubkeys = {}) const;
