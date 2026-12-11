@@ -99,6 +99,31 @@ DISABLE_VS_WARNINGS(4267)
 // used to overestimate the block reward when estimating a per kB to use
 #define BLOCK_REWARD_OVERESTIMATE (10 * 1000000000000)
 
+namespace {
+// The key pair behind the HF12 security signature on mined (non-POS) blocks.
+//
+// MAINNET and TESTNET verify against the upstream public key, which every historic mined block on
+// those chains is signed for; any other key makes a node refuse their history. Its secret is not
+// in this source (the upstream string here is not the matching secret), so a node built from it
+// cannot sign mined blocks for those networks, as upstream.
+//
+// DEVNET and FAKECHAIN mine their first blocks locally, so they use a pair whose secret is known.
+struct security_signature_keys
+{
+  std::string_view secret;
+  std::string_view pub;
+};
+
+security_signature_keys security_signature_keys_for(network_type nettype)
+{
+  if (nettype == network_type::DEVNET || nettype == network_type::FAKECHAIN)
+    return {"8ebcfeacd9d82b1c2850a62ef2969483571f8bcfd86f59db9eb74d0002795705",
+            "1c5d23adfbba005ccaa1eb165b9ba700936e957aa3975600e2342ddfeb29b86b"};
+  return {"8616b3fbc071ba5ed64e50cd4350691fa8fb07610fb61b698f2c989d1b30ea08",
+          "96069fc5b64e6d1b017f533f8189b8f198dfef5bf436b7b34877fef27c434b1b"};
+}
+} // namespace
+
 Blockchain::block_extended_info::block_extended_info(const alt_block_data_t &src, block const &blk, checkpoint_t const *checkpoint)
 {
   assert((src.checkpointed) == (checkpoint != nullptr));
@@ -1674,13 +1699,12 @@ bool Blockchain::create_block_template_internal(block& b, const crypto::hash *fr
     if ((hf_version >= hf::hf12_security_signature) && info.is_miner){
         crypto::hash hash = cryptonote::make_security_hash_from(height,
                                                                 b);
-        const std::string skey_string = "8ebcfeacd9d82b1c2850a62ef2969483571f8bcfd86f59db9eb74d0002795705";
+        const auto keys = security_signature_keys_for(m_nettype);
         crypto::secret_key skey;
-        tools::hex_to_type(skey_string,skey);
-        const std::string pkey_string = "1c5d23adfbba005ccaa1eb165b9ba700936e957aa3975600e2342ddfeb29b86b";
+        tools::hex_to_type(keys.secret,skey);
 
         crypto::public_key pkey;
-        tools::hex_to_type(pkey_string,pkey);
+        tools::hex_to_type(keys.pub,pkey);
         LOG_PRINT_L1("Miner pubkey is " << tools::type_to_hex(pkey));
 
         crypto::generate_signature(hash, pkey, skey, security_signature);
@@ -5173,9 +5197,8 @@ bool Blockchain::add_new_block(const block& bl, block_verification_context& bvc,
                                                                                              security_signature);
         if (has_security_signature) {
             uint64_t height = cryptonote::get_block_height(bl);
-            const std::string pkey_string = "1c5d23adfbba005ccaa1eb165b9ba700936e957aa3975600e2342ddfeb29b86b";
             crypto::public_key pkey;
-            tools::hex_to_type(pkey_string,pkey);
+            tools::hex_to_type(security_signature_keys_for(m_nettype).pub,pkey);
             crypto::hash hash = cryptonote::make_security_hash_from(height,
                                                                     bl); //in security_signature we need height currentblock weight miner_address
             if (!crypto::check_signature(hash, pkey, security_signature)) {
