@@ -186,6 +186,12 @@ pub mod omq_client;
 #[cfg(feature = "evm-watcher")]
 pub mod evm_watcher;
 
+/// G2-5: keeps the seat's fee wallet split into several outputs, so it can pay several
+/// transactions in a row while its change is still locked. Built with the `evm-watcher` feature
+/// (it talks to the wallet RPC through the same JSON-RPC client).
+#[cfg(feature = "evm-watcher")]
+pub mod fee_wallet;
+
 /// Phase E.1 Beldex watcher + the A.5 bridge-memo codec: consumes
 /// `gateway_get_history` deposit events, decodes the destination memo
 /// ([`beldex_watcher::BridgeMemo`]), resolves it via the E.3 chain registry into a

@@ -4988,6 +4988,18 @@ where
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(5_000_000_000);
     let mut fee_wallet_address: Option<String> = None;
+    // G2-5: the fee wallet is kept split into this many outputs of this many atomic units, so
+    // it can pay an ack, an attestation, a check-in and an absence report in a row while the
+    // change of the last one is still locked (default 8 outputs of 1 BDX). 0 outputs = never split.
+    let fee_wallet_outputs: usize = std::env::var("BRIDGE_SIGNER_FEE_WALLET_OUTPUTS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(beldex_bridge_signer::fee_wallet::DEFAULT_WANT);
+    let fee_wallet_piece: u64 = std::env::var("BRIDGE_SIGNER_FEE_WALLET_PIECE")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|&p: &u64| p > 0)
+        .unwrap_or(beldex_bridge_signer::fee_wallet::DEFAULT_PIECE);
     // L1's observed key epoch per chain, refreshed with the ack sweep.
     let mut l1_observed: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
 
@@ -5866,6 +5878,21 @@ where
                         .and_then(|a| a.get("address").and_then(|x| x.as_str()).map(str::to_string));
                     if let Some(a) = &fee_wallet_address {
                         status.set("fee_wallet_address", a.as_str());
+                    }
+                }
+                // G2-5: one output pays one transaction per lock period. Keep several.
+                if fee_wallet_outputs > 0 {
+                    if let Some(a) = &fee_wallet_address {
+                        let c = beldex_bridge_signer::fee_wallet::check_and_split(w, a, fee_wallet_outputs, fee_wallet_piece);
+                        status.set("fee_wallet_outputs", c.outputs.total());
+                        status.set("fee_wallet_outputs_unlocked", c.outputs.unlocked);
+                        if let Some(tx) = &c.split_tx {
+                            println!(
+                                "  fee wallet held {} output(s); split it toward {fee_wallet_outputs} (tx {tx})",
+                                c.outputs.total()
+                            );
+                        }
+                        status.problem("fee_wallet_outputs", c.problem);
                     }
                 }
             }
