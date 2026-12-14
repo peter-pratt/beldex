@@ -219,3 +219,16 @@ TEST(select_outputs, same_distribution)
   MDEBUG("avg_dev: " << avg_dev);
   ASSERT_LT(avg_dev, 0.02);
 }
+
+// G3-11: a deposit to a gateway (a bridge deposit) with no priority chosen goes as unimportant,
+// never flash; a chosen priority is kept, and transfers to no gateway are unchanged.
+TEST(transfer_priority, gateway_deposit_defaults_to_unimportant)
+{
+  using namespace tools;
+  EXPECT_EQ(transfer_priority(tx_priority_default, true), uint32_t{tx_priority_unimportant});
+  for (uint32_t p : {tx_priority_unimportant, tx_priority_normal, tx_priority_elevated, tx_priority_priority, tx_priority_flash})
+    EXPECT_EQ(transfer_priority(p, true), p) << "a chosen priority " << p << " must be kept";
+  for (uint32_t p = tx_priority_default; p < tx_priority_last; ++p)
+    EXPECT_EQ(transfer_priority(p, false), p) << "a transfer to no gateway must be unchanged";
+  static_assert(transfer_priority(tx_priority_default, true) != tx_priority_flash);
+}

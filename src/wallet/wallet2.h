@@ -233,6 +233,17 @@ private:
     tx_priority_last
   };
 
+  // G3-11: the priority of a transfer that pays a gateway (a bridge deposit). The bridge acts on
+  // a deposit only once its block is checkpoint-final, so a flash lock makes the mint no faster:
+  // it costs three times the fee and fails outright when the flash quorum is short. So a deposit
+  // whose sender chose no priority (`requested` = tx_priority_default) goes as unimportant, the
+  // one priority the wallet never turns into flash. A priority the sender chose is kept.
+  // Transfers to no gateway are unchanged (`requested` is returned as it is).
+  constexpr uint32_t transfer_priority(uint32_t requested, bool pays_a_gateway)
+  {
+    return pays_a_gateway && requested == tx_priority_default ? uint32_t{tx_priority_unimportant} : requested;
+  }
+
   class wallet_keys_unlocker;
   class wallet2
   {

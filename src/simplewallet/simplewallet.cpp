@@ -5925,6 +5925,7 @@ bool simple_wallet::transfer_main(Transfer transfer_type, const std::vector<std:
   std::set<uint32_t> subaddr_indices  = {};
 
   if (!parse_subaddr_indices_and_priority(*m_wallet, local_args, subaddr_indices, priority, m_current_subaddress_account)) return false;
+  const uint32_t typed_priority = priority; // 0 = none typed (G3-11 gateway deposits use this)
 
 
   if (priority == 0)
@@ -6151,6 +6152,21 @@ bool simple_wallet::transfer_main(Transfer transfer_type, const std::vector<std:
     }
 
     dsts.push_back(de);
+  }
+
+  // G3-11: a deposit to a gateway (a bridge deposit) with no priority typed goes as unimportant,
+  // not flash. The bridge mints only once the deposit's block is final, so a flash lock gains
+  // nothing: it costs three times the fee and fails when the flash quorum is short.
+  if (std::any_of(dsts.begin(), dsts.end(), [](const auto& d) { return d.is_gateway; }))
+  {
+    const uint32_t deposit_priority = tools::transfer_priority(typed_priority, /*pays_a_gateway=*/true);
+    if (deposit_priority != typed_priority)
+    {
+      priority = deposit_priority;
+      message_writer() << tr("Gateway deposit: sending at unimportant priority, not flash. A bridge mints only once "
+                             "the deposit's block is final, so flash would cost three times the fee and gain nothing. "
+                             "To flash anyway, type the priority: transfer flash <gateway address> <amount> ...");
+    }
   }
 
   if (subtract_fee_from_all)

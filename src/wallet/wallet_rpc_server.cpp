@@ -1158,7 +1158,9 @@ namespace tools
     validate_transfer(req.destinations, req.payment_id, dsts, extra, true);
 
     {
-      uint32_t priority = convert_priority(req.priority);
+      // G3-11: a deposit to a gateway with no priority given goes as unimportant, not flash.
+      const bool pays_a_gateway = std::any_of(dsts.begin(), dsts.end(), [](const auto& d) { return d.is_gateway; });
+      uint32_t priority = convert_priority(transfer_priority(req.priority, pays_a_gateway));
       auto hf_version = m_wallet->get_hard_fork_version();
       if (!hf_version)
         throw wallet_rpc_error{error_code::HF_QUERY_FAILED, tools::ERR_MSG_NETWORK_VERSION_QUERY_FAILED};
@@ -1267,7 +1269,9 @@ namespace tools
     validate_transfer(req.destinations, req.payment_id, dsts, extra, true);
 
     {
-      uint32_t priority = convert_priority(req.priority);
+      // G3-11: a deposit to a gateway with no priority given goes as unimportant, not flash.
+      const bool pays_a_gateway = std::any_of(dsts.begin(), dsts.end(), [](const auto& d) { return d.is_gateway; });
+      uint32_t priority = convert_priority(transfer_priority(req.priority, pays_a_gateway));
       auto hf_version = m_wallet->get_hard_fork_version();
       if (!hf_version)
         throw wallet_rpc_error{error_code::HF_QUERY_FAILED, tools::ERR_MSG_NETWORK_VERSION_QUERY_FAILED};
