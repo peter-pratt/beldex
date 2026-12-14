@@ -50,23 +50,9 @@ TX_EXTRA_TAG_GATEWAY_BRIDGE_MEMO = 0x7D
 # friendly names for display; an id that isn't listed decodes exactly the same
 # and is simply shown as its number.
 CHAIN_NAMES = {
-    1: "ethereum",
-    10: "optimism",
     56: "bsc",
-    137: "polygon",
-    250: "fantom",
-    8453: "base",
-    42161: "arbitrum",
-    43114: "avalanche",
     97: "bsc-testnet",
-    4002: "fantom-testnet",
-    17000: "holesky",
-    43113: "avalanche-fuji",
-    80002: "polygon-amoy",
-    84532: "base-sepolia",
-    421614: "arbitrum-sepolia",
-    11155111: "sepolia",
-    11155420: "optimism-sepolia",
+    31337: "devnet-hardhat",
 }
 
 

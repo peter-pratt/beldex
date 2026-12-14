@@ -43,8 +43,8 @@ struct transfer_destination
 
   // Gateway bridge memo (HF22+), OPTIONAL: only meaningful when `address` is a
   // gwB…/gwiB… gateway address. bridge_chain_id is the real EVM chain id (EIP-155,
-  // e.g. 1 for Ethereum mainnet, 11155111 for Sepolia), resolved via the daemon's
-  // gateway chain registry; bridge_evm_address is 40-char hex (optional "0x").
+  // 56 for BSC, 97 for BSC testnet; cryptonote::SUPPORTED_BRIDGE_CHAINS lists the accepted
+  // ones); bridge_evm_address is 40-char hex (optional "0x").
   // Leave bridge_chain_id 0 for no memo (0 is not a valid EVM chain id).
   uint64_t bridge_chain_id = 0;
   std::string bridge_evm_address;

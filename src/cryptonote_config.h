@@ -558,25 +558,13 @@ static_assert(bridge_gateway_pin_well_formed(bridge_gateway_pin(network_type::MA
               && bridge_gateway_pin_well_formed(bridge_gateway_pin(network_type::FAKECHAIN)),
               "a bridge_gateway_pin must be 64 lowercase hex characters (the gateway id), without 0x");
 
+// The bridge runs on BNB Smart Chain only: wBDX is deployed there, and the signers and
+// relayer watch and send to it alone. A deposit memo naming any other chain would take the
+// user's BDX into the reserve with nowhere to mint it, so the wallet and the RPCs refuse it
+// up front. Add a chain here only once wBDX is deployed on it and the bridge serves it.
 inline constexpr std::array SUPPORTED_BRIDGE_CHAINS = {
-  BridgeChain{1,        MAINNET, "ethereum"},
-  BridgeChain{10,       MAINNET, "optimism"},
   BridgeChain{56,       MAINNET, "bsc"},
-  BridgeChain{137,      MAINNET, "polygon"},
-  BridgeChain{250,      MAINNET, "fantom"},
-  BridgeChain{8453,     MAINNET, "base"},
-  BridgeChain{42161,    MAINNET, "arbitrum"},
-  BridgeChain{43114,    MAINNET, "avalanche"},
-
   BridgeChain{97,       TESTNET, "bsc-testnet"},
-  BridgeChain{4002,     TESTNET, "fantom-testnet"},
-  BridgeChain{17000,    TESTNET, "holesky"},
-  BridgeChain{43113,    TESTNET, "avalanche-fuji"},
-  BridgeChain{80002,    TESTNET, "polygon-amoy"},
-  BridgeChain{84532,    TESTNET, "base-sepolia"},
-  BridgeChain{421614,   TESTNET, "arbitrum-sepolia"},
-  BridgeChain{11155111, TESTNET, "sepolia"},
-  BridgeChain{11155420, TESTNET, "optimism-sepolia"},
 
   // Local bridge devnet: the hardhat/anvil default chain id, used by
   // utils/local-devnet (bootstrap-bridge.sh / serve-live.sh) against a wBDX

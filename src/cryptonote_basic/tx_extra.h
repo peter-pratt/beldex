@@ -590,8 +590,8 @@ namespace cryptonote
   // Plaintext (visible): version, output_index.
   // Encrypted (ciphertext, 32 bytes): XOR of a 32-byte keystream against a
   // 28-byte plaintext (chain_id (8B LE) || evm_addr (20B)) zero-padded to
-  // 32 bytes. chain_id is the destination chain's real EIP-155 id (1 =
-  // Ethereum mainnet, 11155111 = Sepolia, …) stored verbatim: it is never
+  // 32 bytes. chain_id is the destination chain's real EIP-155 id (56 =
+  // BSC, 97 = BSC testnet, …) stored verbatim: it is never
   // visible to consensus (it only exists once decrypted), so there is nothing
   // for nodes to agree on and no reason to indirect it through a table --
   // which also means a new destination chain needs no core/wallet release.

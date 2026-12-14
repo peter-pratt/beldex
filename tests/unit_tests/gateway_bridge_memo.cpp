@@ -72,7 +72,9 @@ namespace {
   TEST(GatewayBridgeMemo, roundtrip)
   {
     auto dest = random_gateway_keys();
-    const uint64_t chain_id = 11155111; // sepolia (real EIP-155 id)
+    // Not a bridge chain on purpose: the allow-list is input-side only, so any real EIP-155
+    // id must still round-trip through the memo (an older or newer list never breaks decoding).
+    const uint64_t chain_id = 11155111;
     const crypto::eth_address evm = random_eth_address();
 
     crypto::hash h{};
@@ -315,16 +317,16 @@ namespace {
   TEST(BridgeChainAllowList, lookup_and_network_scoping)
   {
     // Known chains resolve to their real EIP-155 id and correct network.
-    const auto* eth = cryptonote::find_bridge_chain(1);
-    ASSERT_NE(eth, nullptr);
-    EXPECT_EQ(eth->chain_id, 1u);
-    EXPECT_EQ(eth->nettype, cryptonote::MAINNET);
-    EXPECT_EQ(eth->name, "ethereum");
+    const auto* bsc_main = cryptonote::find_bridge_chain(56);
+    ASSERT_NE(bsc_main, nullptr);
+    EXPECT_EQ(bsc_main->chain_id, 56u);
+    EXPECT_EQ(bsc_main->nettype, cryptonote::MAINNET);
+    EXPECT_EQ(bsc_main->name, "bsc");
 
-    const auto* sep = cryptonote::find_bridge_chain(11155111);
-    ASSERT_NE(sep, nullptr);
-    EXPECT_EQ(sep->nettype, cryptonote::TESTNET);
-    EXPECT_EQ(sep->name, "sepolia");
+    const auto* bsc_testnet = cryptonote::find_bridge_chain(97);
+    ASSERT_NE(bsc_testnet, nullptr);
+    EXPECT_EQ(bsc_testnet->nettype, cryptonote::TESTNET);
+    EXPECT_EQ(bsc_testnet->name, "bsc-testnet");
 
     // Unsupported ids are rejected -- including 0 (the "no memo" sentinel) and a
     // plausible-looking but unlisted chain.
@@ -346,10 +348,8 @@ namespace {
     // in the testnet list (this is what the surfaces show on a rejection).
     const auto testnet_list = cryptonote::supported_bridge_chains_str(cryptonote::TESTNET);
     const auto mainnet_list = cryptonote::supported_bridge_chains_str(cryptonote::MAINNET);
-    EXPECT_NE(testnet_list.find("sepolia"), std::string::npos);
-    EXPECT_EQ(testnet_list.find("ethereum("), std::string::npos);
-    EXPECT_NE(mainnet_list.find("ethereum("), std::string::npos);
-    EXPECT_EQ(mainnet_list.find("sepolia"), std::string::npos);
+    EXPECT_EQ(testnet_list, "bsc-testnet(97)");
+    EXPECT_EQ(mainnet_list, "bsc(56)");
 
     // A devnet also takes the test chains (a local devnet against BSC testnet), never a
     // mainnet chain; the public networks keep only their own.
@@ -369,6 +369,25 @@ namespace {
     const auto devnet_list = cryptonote::supported_bridge_chains_str(cryptonote::DEVNET);
     EXPECT_NE(devnet_list.find("bsc-testnet(97)"), std::string::npos);
     EXPECT_EQ(devnet_list.find("bsc(56)"), std::string::npos);
+  }
+
+  // G1-3: wBDX lives on BNB Smart Chain only, so a deposit memo may name nothing else. Chains
+  // the bridge does not serve (Ethereum, Sepolia, Polygon, ...) would take the user's BDX into
+  // the reserve with no contract to mint on; they must be refused at input, on every network.
+  TEST(BridgeChainAllowList, bsc_only)
+  {
+    std::set<uint64_t> ids;
+    for (const auto& c : cryptonote::SUPPORTED_BRIDGE_CHAINS)
+      ids.insert(c.chain_id);
+    EXPECT_EQ(ids, (std::set<uint64_t>{56, 97, 31337}));
+
+    for (uint64_t gone : {1ull, 10ull, 137ull, 250ull, 8453ull, 42161ull, 43114ull,
+                          4002ull, 17000ull, 43113ull, 80002ull, 84532ull, 421614ull,
+                          11155111ull, 11155420ull})
+      EXPECT_EQ(cryptonote::find_bridge_chain(gone), nullptr) << "chain " << gone << " is not a bridge chain";
+
+    EXPECT_EQ(cryptonote::supported_bridge_chains_str(cryptonote::DEVNET),
+              "bsc-testnet(97), devnet-hardhat(31337)");
   }
 
   // Prints a DETERMINISTIC (tx_pubkey, view_secret, output_index, plaintext,

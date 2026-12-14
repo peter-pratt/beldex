@@ -274,7 +274,7 @@ TEST(BridgeRegistration, missing_pins_refuse_a_pinned_network)
   const std::string gw(64, 'a');
   const std::vector<BridgeChain> unpinned{BridgeChain{97, TESTNET, "bsc-testnet"}};
   const std::vector<BridgeChain> pinned{BridgeChain{97, TESTNET, "bsc-testnet", "0123456789abcdef0123456789abcdef01234567"}};
-  const std::vector<BridgeChain> pinned_elsewhere{BridgeChain{1, MAINNET, "ethereum", "0123456789abcdef0123456789abcdef01234567"}};
+  const std::vector<BridgeChain> pinned_elsewhere{BridgeChain{56, MAINNET, "bsc", "0123456789abcdef0123456789abcdef01234567"}};
 
   // Not scheduled yet: nothing to refuse, whatever the pins.
   EXPECT_TRUE(bridge_missing_pins(network_type::TESTNET, false, "", unpinned).empty());

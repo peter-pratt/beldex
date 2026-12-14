@@ -2789,9 +2789,9 @@ namespace cryptonote::rpc {
       uint64_t fee = 0;
       // Gateway bridge memo (HF22+), OPTIONAL and parallel to `destinations`:
       // bridge_chain_ids[i] (the destination chain's real EVM chain id, EIP-155 --
-      // e.g. 1 for Ethereum mainnet, 11155111 for Sepolia -- stored verbatim in the
-      // encrypted memo and NOT validated against any known-chain list, since only
-      // the bridge operator ever acts on it) and bridge_evm_addresses[i]
+      // 56 for BSC, 97 for BSC testnet -- stored verbatim in the encrypted memo; it
+      // must be one of cryptonote::SUPPORTED_BRIDGE_CHAINS for this network, so a
+      // deposit naming a chain the bridge does not serve is refused here) and bridge_evm_addresses[i]
       // (40-char hex, optional "0x") tag
       // destinations[i] with a destination-chain routing hint, encrypted into a
       // paired tx_extra entry. Leave both empty for no memos; if either is
