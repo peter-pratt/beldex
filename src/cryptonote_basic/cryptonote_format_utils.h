@@ -183,6 +183,21 @@ namespace cryptonote
   // refused, and a mixed-case address must carry a valid EIP-55 checksum (all-lowercase or
   // all-uppercase carries none and is taken as written). `reason` says what is wrong.
   bool parse_bridge_evm_address(std::string_view text, crypto::eth_address& out, std::string& reason);
+  // The address as 0x + 40 hex in its EIP-55 checksum case, the form EVM wallets show.
+  std::string bridge_evm_address_str(const crypto::eth_address& addr);
+
+  // G3-10: the one check for a destination that pays a gateway, shared by the CLI, the wallet
+  // RPC and the daemon's gateway_create_transfer, so every way of building a deposit refuses
+  // the same mistakes. `chain_id` 0 = no memo; `evm_text` is the memo's EVM address as typed.
+  // `to_bridge_reserve`: the gateway carries the bridge_reserve flag (it is the bridge), so the
+  // deposit needs a memo (the bridge cannot mint without one) and may not exceed
+  // bridge_deposit_max. Returns "" when the destination is fine, else what is wrong; on success
+  // with a memo, `chain` and `evm_out` hold it.
+  std::string check_bridge_deposit(network_type nettype, bool to_bridge_reserve, uint64_t amount,
+                                   uint64_t chain_id, std::string_view evm_text,
+                                   const BridgeChain*& chain, crypto::eth_address& evm_out);
+  // "BSC testnet (97) 0xAbC…" for showing a deposit's destination before it is sent.
+  std::string bridge_deposit_destination_str(uint64_t chain_id, const crypto::eth_address& addr);
   bool add_gateway_repoint_to_tx_extra(std::vector<uint8_t>& tx_extra, const tx_extra_gateway_repoint& op);
   bool add_gateway_release_ref_to_tx_extra(std::vector<uint8_t>& tx_extra, const tx_extra_gateway_release_ref& ref);
   bool add_bridge_registration_to_tx_extra(std::vector<uint8_t>& tx_extra, const tx_extra_bridge_registration& reg);

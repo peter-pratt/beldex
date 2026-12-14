@@ -3950,39 +3950,23 @@ namespace cryptonote::rpc {
         d.gateway_id = info.gateway_id;
         d.amount     = req.amounts[i];
         d.payment_id = info.has_payment_id ? info.payment_id : 0;
-        if (!req.bridge_chain_ids.empty() && req.bridge_chain_ids[i] != 0)
+        // G3-10: the same deposit checks as the wallets (memo required by the bridge, BSC chains
+        // only, a valid non-zero checksummed address, the per-tx max).
+        cryptonote::gateway_account_data dest_acct;
+        const bool to_bridge = cryptonote::load_gateway_account(db, info.gateway_id, dest_acct)
+                               && !dest_acct.descriptor_history.empty()
+                               && dest_acct.latest_descriptor().is_bridge_reserve();
+        const uint64_t chain_id = req.bridge_chain_ids.empty() ? 0 : req.bridge_chain_ids[i];
+        const std::string evm_text = req.bridge_evm_addresses.empty() ? "" : req.bridge_evm_addresses[i];
+        const cryptonote::BridgeChain* chain = nullptr;
+        crypto::eth_address eth_addr{};
+        if (auto err = cryptonote::check_bridge_deposit(nettype, to_bridge, req.amounts[i], chain_id, evm_text, chain, eth_addr);
+            !err.empty())
+          throw rpc_error{ERROR_WRONG_PARAM, "destinations[" + std::to_string(i) + "]: " + err};
+        if (chain)
         {
-          // bridge_chain_ids[i] is the destination chain's real EIP-155 id, stored
-          // verbatim in the (encrypted) memo. Checked against the supported-chain
-          // allow-list (input-side only; see cryptonote_config.h) so an unsupported
-          // or wrong-network chain is rejected here instead of being encrypted into
-          // a routing hint the bridge operator cannot honour.
-          const auto* chain = cryptonote::find_bridge_chain(req.bridge_chain_ids[i]);
-          if (!chain)
-            throw rpc_error{ERROR_WRONG_PARAM,
-                "unsupported bridge_chain_ids[" + std::to_string(i) + "]: " +
-                std::to_string(req.bridge_chain_ids[i]) + ". Supported: " +
-                cryptonote::supported_bridge_chains_str(nettype)};
-          if (!cryptonote::bridge_chain_usable_on(*chain, nettype))
-            throw rpc_error{ERROR_WRONG_PARAM,
-                "bridge_chain_ids[" + std::to_string(i) + "] (" + std::string(chain->name) +
-                ") is not valid on this daemon's network. Supported: " +
-                cryptonote::supported_bridge_chains_str(nettype)};
-          std::string_view eth_hex = req.bridge_evm_addresses[i];
-          if (eth_hex.size() >= 2 && eth_hex[0] == '0' && (eth_hex[1] == 'x' || eth_hex[1] == 'X'))
-            eth_hex.remove_prefix(2);
-          crypto::eth_address eth_addr{};
-          if (!tools::hex_to_type(eth_hex, eth_addr))
-            throw rpc_error{ERROR_WRONG_PARAM, "invalid bridge_evm_addresses[" + std::to_string(i) + "] (expected 40-char hex, optional 0x prefix)"};
-          d.gateway_bridge_chain_id = req.bridge_chain_ids[i];
+          d.gateway_bridge_chain_id = chain_id;
           d.gateway_bridge_evm_addr = eth_addr;
-        }
-        else if (!req.bridge_evm_addresses.empty() && !req.bridge_evm_addresses[i].empty())
-        {
-          // An address with no chain id would be silently dropped; that is
-          // almost certainly a caller mistake, so reject it rather than ignore it.
-          throw rpc_error{ERROR_WRONG_PARAM,
-              "bridge_evm_addresses[" + std::to_string(i) + "] set without a bridge_chain_ids[" + std::to_string(i) + "]"};
         }
         gw_dests.push_back(d);
       }

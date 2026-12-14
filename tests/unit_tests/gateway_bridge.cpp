@@ -2519,6 +2519,74 @@ TEST(GatewayBridgeMemo, evm_addresses_are_checked_before_a_deposit)
     EXPECT_FALSE(parse_bridge_evm_address(bad, a, reason)) << bad;
 }
 
+// G3-10: the confirmation shows the address in its EIP-55 case, as EVM wallets do.
+TEST(GatewayBridgeMemo, evm_address_shown_with_its_checksum)
+{
+  for (const char* want : {"0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed", "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359",
+                           "0xdbF03B407c01E7cD3CBea99509d93f8DDDC8C6FB", "0xD1220A0cf47c7B9Be7A2E6BA89F429762e7b9aDb"})
+  {
+    crypto::eth_address a{};
+    std::string reason;
+    ASSERT_TRUE(parse_bridge_evm_address(want, a, reason)) << reason;
+    EXPECT_EQ(bridge_evm_address_str(a), want);
+  }
+  crypto::eth_address a{};
+  std::string reason;
+  ASSERT_TRUE(parse_bridge_evm_address("0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed", a, reason));
+  EXPECT_EQ(bridge_deposit_destination_str(97, a), "BSC testnet (97) 0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed");
+}
+
+// G3-10: one check for every way of building a deposit (CLI, wallet RPC, the daemon's
+// gateway_create_transfer). Each refusal here is a deposit that would never be minted.
+TEST(GatewayBridgeMemo, deposit_checks_shared_by_wallets_and_daemon)
+{
+  const BridgeChain* chain = nullptr;
+  crypto::eth_address a{};
+  const std::string good = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed";
+  const uint64_t bdx = 1'000'000'000;
+  auto check = [&](network_type n, bool bridge, uint64_t amount, uint64_t id, const std::string& evm) {
+    return check_bridge_deposit(n, bridge, amount, id, evm, chain, a);
+  };
+
+  // A good deposit to the bridge: chain and address come back.
+  EXPECT_EQ(check(TESTNET, true, 500 * bdx, 97, good), "");
+  ASSERT_NE(chain, nullptr);
+  EXPECT_EQ(chain->chain_id, 97u);
+  EXPECT_EQ(a.data[0], 0x5a);
+
+  // The bridge needs a memo; another gateway does not.
+  EXPECT_NE(check(TESTNET, true, 500 * bdx, 0, "").find("needs a memo"), std::string::npos);
+  EXPECT_EQ(check(TESTNET, false, 500 * bdx, 0, ""), "");
+  EXPECT_EQ(chain, nullptr);
+  EXPECT_NE(check(TESTNET, false, 500 * bdx, 0, good).find("without a chain id"), std::string::npos);
+
+  // Chains: BSC only, and the network's own.
+  EXPECT_NE(check(TESTNET, true, bdx, 11155111, good).find("unsupported bridge chain id"), std::string::npos);
+  EXPECT_NE(check(TESTNET, true, bdx, 56, good).find("not valid on this network"), std::string::npos);
+  EXPECT_EQ(check(DEVNET, true, bdx, 97, good), "");
+  EXPECT_EQ(check(DEVNET, true, bdx, 31337, good), "");
+
+  // The address: zero, bad checksum, wrong shape.
+  EXPECT_NE(check(TESTNET, true, bdx, 97, "0x0000000000000000000000000000000000000000").find("zero address"), std::string::npos);
+  EXPECT_NE(check(TESTNET, true, bdx, 97, "0x5aaEb6053F3E94C9b9A09f33669435E7Ef1BeAed").find("EIP-55"), std::string::npos);
+  EXPECT_NE(check(TESTNET, true, bdx, 97, "0x5aAeb6053F3E").find("not an EVM address"), std::string::npos);
+  EXPECT_NE(check(TESTNET, false, bdx, 97, "0x0000000000000000000000000000000000000000").find("zero address"), std::string::npos);
+
+  // The per-tx maximum: up to it is fine, one atomic unit more is refused for the bridge only.
+  const BridgeChain& bsc_test = *find_bridge_chain(97);
+  EXPECT_EQ(bridge_deposit_max(bsc_test), GATEWAY_RELEASE_PER_TX_MAX);
+  EXPECT_EQ(check(TESTNET, true, GATEWAY_RELEASE_PER_TX_MAX, 97, good), "");
+  EXPECT_NE(check(TESTNET, true, GATEWAY_RELEASE_PER_TX_MAX + 1, 97, good).find("several smaller deposits"), std::string::npos);
+  EXPECT_EQ(check(TESTNET, false, GATEWAY_RELEASE_PER_TX_MAX + 1, 97, good), "");
+
+  // A pinned mint maximum below the gateway's takes over; one above it does not.
+  BridgeChain low = bsc_test;
+  low.mint_per_tx_max = 1'000 * bdx;
+  EXPECT_EQ(bridge_deposit_max(low), 1'000 * bdx);
+  low.mint_per_tx_max = GATEWAY_RELEASE_PER_TX_MAX * 2;
+  EXPECT_EQ(bridge_deposit_max(low), GATEWAY_RELEASE_PER_TX_MAX);
+}
+
 // The owner's standalone cancel (a version-1 takeover step): signed over the gateway and the
 // takeover's start height, not over the carrying tx, so the owner committee signs it from
 // chain state alone and any wallet carries it in a bridge_registration tx.

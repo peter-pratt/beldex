@@ -1467,6 +1467,10 @@ private:
     // authority is the signature inside it, not this wallet, which only pays the fee.
     // HF23: carry a finished governance freeze or re-point (a tx_extra fragment holding it,
     // signed by the checkpoint quorum); this wallet only pays the fee.
+    // G3-10: whether the daemon has `gateway_id` registered with the bridge_reserve flag, i.e.
+    // it is the bridge, so a deposit to it needs a memo and a bounded amount. Throws when the
+    // daemon cannot be asked: the deposit's checks depend on the answer.
+    bool gateway_is_bridge_reserve(const crypto::public_key& gateway_id);
     bridge_rotation_ack_result create_gateway_governance_tx(const std::vector<uint8_t>& op_extra, uint32_t priority = 0, std::set<uint32_t> subaddr_indices = {});
     // HF23: carry one committee member's key attestation (tx_extra_bridge_key_attestation).
     bridge_rotation_ack_result create_bridge_key_attestation_tx(const cryptonote::tx_extra_bridge_key_attestation& att, uint32_t priority = 0, std::set<uint32_t> subaddr_indices = {});

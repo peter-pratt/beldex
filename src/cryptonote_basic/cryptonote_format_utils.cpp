@@ -1010,6 +1010,15 @@ namespace cryptonote
     return result;
   }
   //---------------------------------------------------------------
+  namespace {
+    // EIP-55: keccak256 of the lowercase hex; a letter is upper case iff its nibble is 8 or more.
+    bool eip55_upper(const crypto::hash& h, size_t i)
+    {
+      const auto* hb = reinterpret_cast<const unsigned char*>(h.data);
+      const int nibble = (i % 2 == 0) ? (hb[i / 2] >> 4) : (hb[i / 2] & 0x0f);
+      return nibble >= 8;
+    }
+  }
   bool parse_bridge_evm_address(std::string_view text, crypto::eth_address& out, std::string& reason)
   {
     std::string_view hex = text;
@@ -1033,20 +1042,16 @@ namespace cryptonote
     }
     if (lower && upper)
     {
-      // EIP-55: a letter is upper case iff the matching nibble of keccak256(lowercase hex)
-      // is 8 or more.
       std::string low(hex);
       for (char& c : low)
         if (c >= 'A' && c <= 'F') c = c - 'A' + 'a';
       const crypto::hash h = crypto::cn_fast_hash(low.data(), low.size());
-      const auto* hb = reinterpret_cast<const unsigned char*>(h.data);
       for (size_t i = 0; i < 40; ++i)
       {
         const char c = hex[i];
         if (!((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
           continue;
-        const int nibble = (i % 2 == 0) ? (hb[i / 2] >> 4) : (hb[i / 2] & 0x0f);
-        if ((nibble >= 8) != (c >= 'A' && c <= 'F'))
+        if (eip55_upper(h, i) != (c >= 'A' && c <= 'F'))
         {
           reason = "the EIP-55 checksum (its mix of upper and lower case) does not match: "
                    "a character is probably mistyped";
@@ -1055,6 +1060,56 @@ namespace cryptonote
       }
     }
     return true;
+  }
+  //---------------------------------------------------------------
+  std::string bridge_evm_address_str(const crypto::eth_address& addr)
+  {
+    std::string hex = tools::type_to_hex(addr);
+    const crypto::hash h = crypto::cn_fast_hash(hex.data(), hex.size());
+    for (size_t i = 0; i < hex.size(); ++i)
+      if (hex[i] >= 'a' && hex[i] <= 'f' && eip55_upper(h, i))
+        hex[i] = hex[i] - 'a' + 'A';
+    return "0x" + hex;
+  }
+  //---------------------------------------------------------------
+  std::string check_bridge_deposit(network_type nettype, bool to_bridge_reserve, uint64_t amount,
+                                   uint64_t chain_id, std::string_view evm_text,
+                                   const BridgeChain*& chain, crypto::eth_address& evm_out)
+  {
+    chain = nullptr;
+    if (chain_id == 0)
+    {
+      if (!evm_text.empty())
+        return "an EVM address was given without a chain id";
+      if (to_bridge_reserve)
+        return "this gateway is the bridge, and a deposit to it needs a memo naming where to mint: "
+               "<chain id>:0x<EVM address>. Supported chains: " + supported_bridge_chains_str(nettype);
+      return {};
+    }
+    const BridgeChain* c = find_bridge_chain(chain_id);
+    if (!c)
+      return "unsupported bridge chain id: " + std::to_string(chain_id) +
+             ". Supported: " + supported_bridge_chains_str(nettype);
+    if (!bridge_chain_usable_on(*c, nettype))
+      return "bridge chain " + std::string(c->name) + "(" + std::to_string(chain_id) +
+             ") is not valid on this network. Supported: " + supported_bridge_chains_str(nettype);
+    std::string why;
+    if (!parse_bridge_evm_address(evm_text, evm_out, why))
+      return "invalid bridge EVM address " + std::string(evm_text) + ": " + why;
+    if (to_bridge_reserve && amount > bridge_deposit_max(*c))
+      return print_money(amount) + " BDX is more than one bridge deposit to " + std::string(c->label) +
+             " can carry (" + print_money(bridge_deposit_max(*c)) +
+             " BDX); it would never be minted. Send it as several smaller deposits";
+    chain = c;
+    return {};
+  }
+  //---------------------------------------------------------------
+  std::string bridge_deposit_destination_str(uint64_t chain_id, const crypto::eth_address& addr)
+  {
+    const BridgeChain* c = find_bridge_chain(chain_id);
+    std::string out = c ? std::string(c->label) : std::string("chain");
+    out += " (" + std::to_string(chain_id) + ") " + bridge_evm_address_str(addr);
+    return out;
   }
   //---------------------------------------------------------------
   bool add_gateway_takeover_to_tx_extra(std::vector<uint8_t>& tx_extra, const tx_extra_gateway_takeover& op)

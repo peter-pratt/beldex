@@ -948,35 +948,20 @@ namespace tools
         de.gateway_id         = gw_info.gateway_id;
         de.gateway_payment_id = gw_info.has_payment_id ? gw_info.payment_id : 0;
 
-        if (it->bridge_chain_id != 0)
+        // G3-10: the deposit checks every way of building a deposit shares (memo required by
+        // the bridge, BSC chains only, a valid non-zero checksummed address, the per-tx max).
+        bool to_bridge = false;
+        try { to_bridge = m_wallet->gateway_is_bridge_reserve(gw_info.gateway_id); }
+        catch (const std::exception& e) { throw wallet_rpc_error{error_code::NO_DAEMON_CONNECTION, e.what()}; }
+        const cryptonote::BridgeChain* chain = nullptr;
+        crypto::eth_address eth_addr{};
+        if (auto err = cryptonote::check_bridge_deposit(m_wallet->nettype(), to_bridge, it->amount,
+                it->bridge_chain_id, it->bridge_evm_address, chain, eth_addr); !err.empty())
+          throw wallet_rpc_error{error_code::WRONG_ADDRESS, it->address + ": " + err};
+        if (chain)
         {
-          // bridge_chain_id is the destination chain's real EIP-155 id, stored
-          // verbatim in the (encrypted) memo. Checked against the supported-chain
-          // allow-list (input-side only; see cryptonote_config.h) so an unsupported
-          // or wrong-network chain is rejected here instead of being encrypted into
-          // a routing hint the bridge operator cannot honour.
-          const auto* chain = cryptonote::find_bridge_chain(it->bridge_chain_id);
-          if (!chain)
-            throw wallet_rpc_error{error_code::WRONG_ADDRESS,
-                "unsupported bridge_chain_id: "s + std::to_string(it->bridge_chain_id) +
-                ". Supported: " + cryptonote::supported_bridge_chains_str(m_wallet->nettype())};
-          if (!cryptonote::bridge_chain_usable_on(*chain, m_wallet->nettype()))
-            throw wallet_rpc_error{error_code::WRONG_ADDRESS,
-                "bridge_chain_id "s + std::to_string(it->bridge_chain_id) + " (" + std::string(chain->name) +
-                ") is not valid on this wallet's network. Supported: " +
-                cryptonote::supported_bridge_chains_str(m_wallet->nettype())};
-          crypto::eth_address eth_addr{};
-          std::string why;
-          if (!cryptonote::parse_bridge_evm_address(it->bridge_evm_address, eth_addr, why))
-            throw wallet_rpc_error{error_code::WRONG_ADDRESS, "invalid bridge_evm_address "s + it->bridge_evm_address + ": " + why};
           de.gateway_bridge_chain_id = it->bridge_chain_id;
           de.gateway_bridge_evm_addr = eth_addr;
-        }
-        else if (!it->bridge_evm_address.empty())
-        {
-          // An address with no chain id would be silently dropped; that is almost
-          // certainly a caller mistake, so reject it rather than ignore it.
-          throw wallet_rpc_error{error_code::WRONG_ADDRESS, "bridge_evm_address set without a bridge_chain_id"};
         }
 
         dsts.push_back(de);

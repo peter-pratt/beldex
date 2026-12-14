@@ -8568,6 +8568,20 @@ wallet2::bridge_slash_result wallet2::create_bridge_slash_tx(const std::string& 
   return result;
 }
 
+bool wallet2::gateway_is_bridge_reserve(const crypto::public_key& gateway_id)
+{
+  nlohmann::json params{{"gateway_address", tools::type_to_hex(gateway_id)}};
+  nlohmann::json res;
+  try {
+    res = m_http_client.json_rpc("get_gateway_info", params);
+  } catch (const std::exception& e) {
+    throw std::runtime_error{"could not ask the daemon whether the gateway is the bridge: "s + e.what()};
+  }
+  if (res.value("status", "") != rpc::STATUS_OK)
+    throw std::runtime_error{"could not ask the daemon whether the gateway is the bridge: "s + res.value("status", "no status")};
+  return res.value("registered", false) && res.value("bridge_reserve", false);
+}
+//----------------------------------------------------------------------------------------------------
 wallet2::bridge_rotation_ack_result wallet2::create_gateway_governance_tx(const std::vector<uint8_t>& op_extra, uint32_t priority, std::set<uint32_t> subaddr_indices)
 {
   bridge_rotation_ack_result result{};

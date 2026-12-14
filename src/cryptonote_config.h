@@ -512,6 +512,13 @@ struct BridgeChain
   // chain stays closed to acks until its contract is deployed and pinned here. Empty = not
   // pinned yet. (Local networks bind each chain to the first contract an ack names.)
   std::string_view wbdx_contract = {};
+  // How the chain is named to a person confirming a deposit ("BSC testnet").
+  std::string_view label = {};
+  // The most one deposit may mint on this chain, in atomic units: the wBDX contract's
+  // perTxMax, pinned with the contract once it is deployed. A larger deposit is never minted,
+  // so the wallet refuses it. 0 = not pinned: only the gateway's own per-tx maximum
+  // (GATEWAY_RELEASE_PER_TX_MAX) applies. See bridge_deposit_max.
+  uint64_t mint_per_tx_max = 0;
 };
 
 // Whether this network takes the bridge's identities only from pins in this file: the
@@ -563,14 +570,15 @@ static_assert(bridge_gateway_pin_well_formed(bridge_gateway_pin(network_type::MA
 // user's BDX into the reserve with nowhere to mint it, so the wallet and the RPCs refuse it
 // up front. Add a chain here only once wBDX is deployed on it and the bridge serves it.
 inline constexpr std::array SUPPORTED_BRIDGE_CHAINS = {
-  BridgeChain{56,       MAINNET, "bsc"},
-  BridgeChain{97,       TESTNET, "bsc-testnet"},
+  //          chain id  network  name             wbdx_contract  label
+  BridgeChain{56,       MAINNET, "bsc",           "",            "BSC"},
+  BridgeChain{97,       TESTNET, "bsc-testnet",   "",            "BSC testnet"},
 
   // Local bridge devnet: the hardhat/anvil default chain id, used by
   // utils/local-devnet (bootstrap-bridge.sh / serve-live.sh) against a wBDX
   // contract on 127.0.0.1:8545. Scoped to DEVNET so it can never be selected
   // from a mainnet or testnet wallet.
-  BridgeChain{31337,    DEVNET,  "devnet-hardhat"},
+  BridgeChain{31337,    DEVNET,  "devnet-hardhat", "",           "local devnet chain"},
 };
 
 // Looks up a chain id in the allow-list, ignoring which network it belongs to.
@@ -606,6 +614,15 @@ inline constexpr const BridgeChain* find_bridge_chain(uint64_t chain_id)
 inline constexpr bool bridge_chain_usable_on(const BridgeChain& c, network_type nettype)
 {
   return c.nettype == nettype || (nettype == network_type::DEVNET && c.nettype == network_type::TESTNET);
+}
+
+// The most one bridge deposit may carry to `c`: the chain's pinned mint maximum when set,
+// never more than the gateway's per-tx maximum. Above it the deposit is never minted (and
+// could never be released back in one withdrawal either), so the wallet refuses it.
+inline constexpr uint64_t bridge_deposit_max(const BridgeChain& c)
+{
+  return c.mint_per_tx_max != 0 && c.mint_per_tx_max < GATEWAY_RELEASE_PER_TX_MAX
+       ? c.mint_per_tx_max : GATEWAY_RELEASE_PER_TX_MAX;
 }
 
 // Comma-separated "name(id)" list of the chains usable on `nettype`, for error

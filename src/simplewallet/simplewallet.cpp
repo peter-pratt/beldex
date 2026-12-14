@@ -2656,7 +2656,7 @@ simple_wallet::simple_wallet()
                            tr("Show the blockchain height."));
   m_cmd_binder.set_handler("transfer", [this](const auto& x) { return transfer(x); },
                            tr(USAGE_TRANSFER),
-                           tr("Transfer <amount> to <address>. If the parameter \"index=<N1>[,<N2>,...]\" is specified, the wallet uses outputs received by addresses of those indices. If omitted, the wallet randomly chooses address indices to be used. In any case, it tries its best not to combine outputs across multiple addresses. <priority> is the priority of the transaction. The higher the priority, the higher the transaction fee. Valid values in priority order (from lowest to highest) are: unimportant, normal, elevated, priority. If omitted, the default value (see the command \"set priority\") is used. Multiple payments can be made at once by adding <address_2> <amount_2> etcetera (before the payment ID, if it's included). The \"subtractfeefrom=\" list allows you to choose which destinations to fund the tx fee from instead of the change output. The fee will be split across the chosen destinations proportionally equally. For example, to make 3 transfers where the fee is taken from the first and third destinations, one could do: \"transfer <addr1> 3 <addr2> 0.5 <addr3> 1 subtractfeefrom=0,2\". Let's say the tx fee is 0.1. The balance would drop by exactly 4.5 BDX including fees, and addr1 & addr3 would receive 2.925 & 0.975 BDX, respectively. Use \"subtractfeefrom=all\" to spread the fee across all destinations. When <address> is a gateway address (gwB.../gwiB...), an optional bridge memo may follow the amount as \"<evm_chain_id>:0x<evm_address>\" (e.g. \"97:0xDeaDBeeF00000000000000000000000000000000\" for BSC testnet), telling the gateway operator which EVM chain and address to forward to. <evm_chain_id> is the destination chain's real EIP-155 id and must be one of the supported chains for this wallet's network (an unsupported id is rejected, and the error lists the valid ones); <evm_address> is 40 hex chars (the 0x prefix is optional). The memo is encrypted to the gateway, so only the gateway owner can read it. It is only accepted after a gateway address; supplying it after an ordinary address is an error."));
+                           tr("Transfer <amount> to <address>. If the parameter \"index=<N1>[,<N2>,...]\" is specified, the wallet uses outputs received by addresses of those indices. If omitted, the wallet randomly chooses address indices to be used. In any case, it tries its best not to combine outputs across multiple addresses. <priority> is the priority of the transaction. The higher the priority, the higher the transaction fee. Valid values in priority order (from lowest to highest) are: unimportant, normal, elevated, priority. If omitted, the default value (see the command \"set priority\") is used. Multiple payments can be made at once by adding <address_2> <amount_2> etcetera (before the payment ID, if it's included). The \"subtractfeefrom=\" list allows you to choose which destinations to fund the tx fee from instead of the change output. The fee will be split across the chosen destinations proportionally equally. For example, to make 3 transfers where the fee is taken from the first and third destinations, one could do: \"transfer <addr1> 3 <addr2> 0.5 <addr3> 1 subtractfeefrom=0,2\". Let's say the tx fee is 0.1. The balance would drop by exactly 4.5 BDX including fees, and addr1 & addr3 would receive 2.925 & 0.975 BDX, respectively. Use \"subtractfeefrom=all\" to spread the fee across all destinations. When <address> is a gateway address (gwB.../gwiB...), a bridge memo may follow the amount as \"<evm_chain_id>:0x<evm_address>\" (e.g. \"97:0xDeaDBeeF00000000000000000000000000000000\" for BSC testnet), telling the gateway operator which EVM chain and address to forward to. <evm_chain_id> is the destination chain's real EIP-155 id and must be one of the supported chains for this wallet's network (an unsupported id is rejected, and the error lists the valid ones); <evm_address> is 40 hex chars (the 0x prefix is optional). The memo is encrypted to the gateway, so only the gateway owner can read it. It is only accepted after a gateway address; supplying it after an ordinary address is an error. A deposit to the bridge's gateway must carry a memo and may not exceed the bridge's per-transaction maximum, and the confirmation shows the chain and address it mints to."));
   m_cmd_binder.set_handler("locked_transfer",
                            [this](const auto& x) { return locked_transfer(x); },
                            tr(USAGE_LOCKED_TRANSFER),
@@ -5748,8 +5748,15 @@ bool simple_wallet::confirm_and_send_tx(std::vector<cryptonote::address_parse_in
   if (ptx_vector.empty())
     return false;
 
+  // G3-10: a bridge deposit is always confirmed, showing where it mints: a wrong chain or
+  // address there can't be taken back.
+  bool bridge_deposit = false;
+  for (const auto& ptx : ptx_vector)
+    for (const auto& d : ptx.dests)
+      bridge_deposit |= d.is_gateway && d.gateway_bridge_chain_id != 0;
+
   // if more than one tx necessary, prompt user to confirm
-  if (m_wallet->always_confirm_transfers() || ptx_vector.size() > 1)
+  if (m_wallet->always_confirm_transfers() || ptx_vector.size() > 1 || bridge_deposit)
   {
       uint64_t total_sent = 0;
       uint64_t total_fee = 0;
@@ -5783,6 +5790,11 @@ bool simple_wallet::confirm_and_send_tx(std::vector<cryptonote::address_parse_in
         if (subaddr_indices.size() > 1)
           prompt << tr("WARNING: Outputs of multiple addresses are being used together, which might potentially compromise your confidentiality.\n");
       }
+      for (const auto& ptx : ptx_vector)
+        for (const auto& d : ptx.dests)
+          if (d.is_gateway && d.gateway_bridge_chain_id != 0)
+            prompt << boost::format(tr("Bridge deposit: %s BDX \u2192 %s\n")) % print_money(d.amount)
+                      % cryptonote::bridge_deposit_destination_str(d.gateway_bridge_chain_id, d.gateway_bridge_evm_addr);
       prompt << boost::format(tr("Sending %s.  ")) % print_money(total_sent);
       if (ptx_vector.size() > 1)
       {
@@ -6030,50 +6042,43 @@ bool simple_wallet::transfer_main(Transfer transfer_type, const std::vector<std:
         // <evm-chain-id> is the real EIP-155 chain id, not a Beldex-internal index.
         // The 0x prefix is optional, matching wallet-rpc/daemon-rpc bridge addresses.
         size_t consumed = 2;
+        uint64_t chain_id = 0;
+        std::string evm_text;
         if (i + 2 < local_args.size())
         {
-          static const std::regex bridge_re("^([0-9]+):(?:0[xX])?([0-9a-fA-F]{40})$");
+          // Any "<digits>:<rest>" token is taken as the memo, so a mistyped EVM address is
+          // refused as one (no valid address contains ':') rather than read as an address.
+          static const std::regex bridge_re("^([0-9]+):(.*)$");
           std::smatch match;
           const std::string& token = local_args[i + 2];
           if (std::regex_match(token, match, bridge_re))
           {
-            uint64_t chain_id = 0;
-            if (!tools::parse_int(match[1].str(), chain_id))
+            if (!tools::parse_int(match[1].str(), chain_id) || chain_id == 0)
             {
               fail_msg_writer() << tr("bridge chain id out of range: ") << match[1].str();
               return false;
             }
-            // chain_id is the destination chain's real EIP-155 id, stored verbatim in
-            // the (encrypted) memo. Check it against the supported-chain allow-list so
-            // a typo'd or unsupported chain fails here rather than becoming a routing
-            // hint the bridge operator cannot honour.
-            const auto* chain = cryptonote::find_bridge_chain(chain_id);
-            if (!chain)
-            {
-              fail_msg_writer() << tr("unsupported bridge chain id: ") << chain_id
-                                << tr(". Supported: ")
-                                << cryptonote::supported_bridge_chains_str(m_wallet->nettype());
-              return false;
-            }
-            if (!cryptonote::bridge_chain_usable_on(*chain, m_wallet->nettype()))
-            {
-              fail_msg_writer() << tr("bridge chain ") << chain->name << "(" << chain_id << ")"
-                                << tr(" is not valid on this wallet's network. Supported: ")
-                                << cryptonote::supported_bridge_chains_str(m_wallet->nettype());
-              return false;
-            }
-            crypto::eth_address evm_addr{};
-            const std::string evm_hex = match[2].str(); // 40 hex chars, 0x already stripped by the regex
-            std::string why;
-            if (!cryptonote::parse_bridge_evm_address(evm_hex, evm_addr, why))
-            {
-              fail_msg_writer() << tr("invalid bridge evm address ") << evm_hex << ": " << why;
-              return false;
-            }
-            de.gateway_bridge_chain_id = chain_id;
-            de.gateway_bridge_evm_addr = evm_addr;
+            evm_text = match[2].str();
             consumed = 3;
           }
+        }
+        // G3-10: the deposit checks every way of building a deposit shares (memo required by
+        // the bridge, BSC chains only, a valid non-zero checksummed address, the per-tx max).
+        bool to_bridge = false;
+        try { to_bridge = m_wallet->gateway_is_bridge_reserve(gw_info.gateway_id); }
+        catch (const std::exception& e) { fail_msg_writer() << e.what(); return false; }
+        const cryptonote::BridgeChain* chain = nullptr;
+        crypto::eth_address evm_addr{};
+        if (auto err = cryptonote::check_bridge_deposit(m_wallet->nettype(), to_bridge, de.amount, chain_id, evm_text, chain, evm_addr);
+            !err.empty())
+        {
+          fail_msg_writer() << err;
+          return false;
+        }
+        if (chain)
+        {
+          de.gateway_bridge_chain_id = chain_id;
+          de.gateway_bridge_evm_addr = evm_addr;
         }
 
         i += consumed;
