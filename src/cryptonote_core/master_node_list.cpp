@@ -77,6 +77,35 @@ namespace master_nodes
   // BRIDGE_COMMITTEE_HISTORY_EPOCHS lives in master_node_list.h, next to the consensus window
   // it bounds (BRIDGE_COMMITTEE_CONSENSUS_EPOCHS).
 
+  std::string bridge_missing_pins(cryptonote::network_type nettype,
+                                  bool hf23_scheduled,
+                                  std::string_view gateway_pin,
+                                  const std::vector<cryptonote::BridgeChain>& chains)
+  {
+    if (!cryptonote::bridge_requires_pins(nettype) || !hf23_scheduled)
+      return {};
+    std::string missing;
+    if (gateway_pin.empty())
+      missing += "the bridge reserve gateway (cryptonote::bridge_gateway_pin)";
+    bool any_contract = false;
+    for (const auto& c : chains)
+      if (c.nettype == nettype && !c.wbdx_contract.empty())
+        any_contract = true;
+    if (!any_contract)
+    {
+      if (!missing.empty()) missing += " and ";
+      missing += "a wBDX contract for at least one of the network's chains (cryptonote::BridgeChain::wbdx_contract)";
+    }
+    return missing;
+  }
+
+  std::string bridge_missing_pins(cryptonote::network_type nettype)
+  {
+    const bool hf23_scheduled = cryptonote::get_hard_fork_heights(nettype, hf::hf23_bridge).first.has_value();
+    return bridge_missing_pins(nettype, hf23_scheduled, cryptonote::bridge_gateway_pin(nettype),
+                               {cryptonote::SUPPORTED_BRIDGE_CHAINS.begin(), cryptonote::SUPPORTED_BRIDGE_CHAINS.end()});
+  }
+
   bool bridge_epoch_recent_enough(uint64_t epoch, uint64_t height, cryptonote::network_type nettype, std::string& reason)
   {
     const uint64_t epoch_blocks = cryptonote::bridge_epoch_blocks(nettype);
@@ -2450,21 +2479,11 @@ namespace master_nodes
       return true;
     }
 
-    // The bridge reserve gateway a network's bridge pays out of (hex gateway id). Anyone may
-    // register a gateway carrying the bridge_reserve flag, so only THIS one's owner changes
-    // count as the gateway's side of a committee rotation — the hand-over a departing seat's
-    // bond waits for. Empty = not pinned. On a local network the first bridge-reserve
-    // gateway registered is then the one. On MAINNET and TESTNET (bridge_requires_pins) an
-    // unpinned gateway is never tracked: no owner change counts, so bonds that wait on the
-    // gateway stay locked until it is pinned here. Pin it before the bridge launches.
+    // The bridge reserve gateway a network's bridge pays out of (hex gateway id); the pins
+    // live in cryptonote_config.h (bridge_gateway_pin), next to the wBDX contract pins.
     std::string_view bridge_gateway_id(cryptonote::network_type nettype)
     {
-      switch (nettype)
-      {
-        case cryptonote::network_type::MAINNET: return "";
-        case cryptonote::network_type::TESTNET: return "";
-        default:                                return "";
-      }
+      return cryptonote::bridge_gateway_pin(nettype);
     }
 
     // Does a baseline name at least one wBDX chain? A seated seat holds a share of every

@@ -801,6 +801,15 @@ namespace cryptonote
         it->version, it->mnode_revision, regtest_test_options.hard_forks.size(), std::time(nullptr)});
     }
 
+    // G1-2: a public network must not reach HF23 on a build without its bridge pins.
+    if (auto missing = master_nodes::bridge_missing_pins(m_nettype); !missing.empty())
+    {
+      MFATAL("This build schedules the bridge hard fork (HF23) on this network but has not pinned "
+             << missing << ". Without the pins no rotation would ever count and every departing "
+             "bridge seat's bond would stay locked. Refusing to start; use a build with the pins.");
+      return false;
+    }
+
     // Master Nodes
     m_master_node_list.set_quorum_history_storage(command_line::get_arg(vm, arg_store_quorum_history));
 

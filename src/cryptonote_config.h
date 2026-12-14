@@ -525,6 +525,39 @@ constexpr bool bridge_requires_pins(network_type n)
   return n == network_type::MAINNET || n == network_type::TESTNET;
 }
 
+// The bridge reserve gateway a network's bridge pays out of: its gateway id as 64 lowercase
+// hex characters. Anyone may register a gateway carrying the bridge_reserve flag, so only THIS
+// one's owner changes count as the gateway's side of a committee rotation, the hand-over a
+// departing seat's bond waits for. Empty = not pinned. On a local network the first
+// bridge-reserve gateway registered is then the one. On MAINNET and TESTNET
+// (bridge_requires_pins) an unpinned gateway is never tracked, and a daemon refuses to start
+// once HF23 is scheduled there without it (master_nodes::bridge_missing_pins).
+constexpr std::string_view bridge_gateway_pin(network_type n)
+{
+  switch (n)
+  {
+    case network_type::MAINNET: return "";
+    case network_type::TESTNET: return "";
+    default:                    return "";
+  }
+}
+
+// A pinned gateway id is compared as lowercase hex, so a pin in any other form would never
+// match and would hold every departing bond with nothing saying why. Refuse it at build.
+constexpr bool bridge_gateway_pin_well_formed(std::string_view pin)
+{
+  if (pin.empty()) return true;
+  if (pin.size() != 64) return false;
+  for (char ch : pin)
+    if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) return false;
+  return true;
+}
+static_assert(bridge_gateway_pin_well_formed(bridge_gateway_pin(network_type::MAINNET))
+              && bridge_gateway_pin_well_formed(bridge_gateway_pin(network_type::TESTNET))
+              && bridge_gateway_pin_well_formed(bridge_gateway_pin(network_type::DEVNET))
+              && bridge_gateway_pin_well_formed(bridge_gateway_pin(network_type::FAKECHAIN)),
+              "a bridge_gateway_pin must be 64 lowercase hex characters (the gateway id), without 0x");
+
 inline constexpr std::array SUPPORTED_BRIDGE_CHAINS = {
   BridgeChain{1,        MAINNET, "ethereum"},
   BridgeChain{10,       MAINNET, "optimism"},

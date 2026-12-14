@@ -266,3 +266,44 @@ TEST(BridgeRegistration, committee_epoch_window_is_what_every_node_keeps)
     }
   }
 }
+
+// --- G1-2: a pinned network refuses HF23 without its pins ---------------------------------
+TEST(BridgeRegistration, missing_pins_refuse_a_pinned_network)
+{
+  using master_nodes::bridge_missing_pins;
+  const std::string gw(64, 'a');
+  const std::vector<BridgeChain> unpinned{BridgeChain{97, TESTNET, "bsc-testnet"}};
+  const std::vector<BridgeChain> pinned{BridgeChain{97, TESTNET, "bsc-testnet", "0123456789abcdef0123456789abcdef01234567"}};
+  const std::vector<BridgeChain> pinned_elsewhere{BridgeChain{1, MAINNET, "ethereum", "0123456789abcdef0123456789abcdef01234567"}};
+
+  // Not scheduled yet: nothing to refuse, whatever the pins.
+  EXPECT_TRUE(bridge_missing_pins(network_type::TESTNET, false, "", unpinned).empty());
+  // Scheduled with nothing pinned: both are named.
+  const auto both = bridge_missing_pins(network_type::TESTNET, true, "", unpinned);
+  EXPECT_NE(both.find("gateway"), std::string::npos) << both;
+  EXPECT_NE(both.find("wBDX contract"), std::string::npos) << both;
+  // Only the contract missing, only the gateway missing, and fully pinned.
+  EXPECT_EQ(bridge_missing_pins(network_type::TESTNET, true, gw, unpinned).find("gateway"), std::string::npos);
+  EXPECT_NE(bridge_missing_pins(network_type::TESTNET, true, gw, unpinned).find("wBDX contract"), std::string::npos);
+  EXPECT_EQ(bridge_missing_pins(network_type::TESTNET, true, "", pinned).find("wBDX contract"), std::string::npos);
+  EXPECT_TRUE(bridge_missing_pins(network_type::TESTNET, true, gw, pinned).empty());
+  // A contract pinned for another network does not count.
+  EXPECT_NE(bridge_missing_pins(network_type::TESTNET, true, gw, pinned_elsewhere).find("wBDX contract"), std::string::npos);
+  EXPECT_NE(bridge_missing_pins(network_type::MAINNET, true, "", unpinned).find("gateway"), std::string::npos);
+
+  // Local networks bind to the first gateway and contract seen, so they never need pins.
+  EXPECT_TRUE(bridge_missing_pins(network_type::DEVNET, true, "", unpinned).empty());
+  EXPECT_TRUE(bridge_missing_pins(network_type::FAKECHAIN, true, "", unpinned).empty());
+
+  // This build: every network it would start on passes (HF23 is not scheduled on
+  // mainnet/testnet yet). When G1-1 schedules it, this fails until the pins land.
+  for (auto n : {network_type::MAINNET, network_type::TESTNET, network_type::DEVNET})
+    EXPECT_TRUE(bridge_missing_pins(n).empty()) << "nettype " << int(n) << ": " << bridge_missing_pins(n);
+
+  // The gateway pin format check that guards cryptonote_config.h.
+  EXPECT_TRUE(bridge_gateway_pin_well_formed(""));
+  EXPECT_TRUE(bridge_gateway_pin_well_formed(gw));
+  EXPECT_FALSE(bridge_gateway_pin_well_formed(std::string(64, 'A')));
+  EXPECT_FALSE(bridge_gateway_pin_well_formed(std::string(63, 'a')));
+  EXPECT_FALSE(bridge_gateway_pin_well_formed("0x" + std::string(62, 'a')));
+}

@@ -79,6 +79,17 @@ namespace master_nodes
   // and not after it. Sets `reason` when it may not.
   bool bridge_epoch_recent_enough(uint64_t epoch, uint64_t height, cryptonote::network_type nettype, std::string& reason);
 
+  // G1-2: what a network that takes its bridge identities only from pins
+  // (cryptonote::bridge_requires_pins) is missing once HF23 is scheduled on it; empty when
+  // nothing is. Unpinned there, no gateway owner change and no rotation ack would ever count,
+  // so every departing seat's bond would stay locked with nothing saying why. A daemon
+  // refuses to start on such a build. The first overload takes its inputs for tests.
+  std::string bridge_missing_pins(cryptonote::network_type nettype,
+                                  bool hf23_scheduled,
+                                  std::string_view gateway_pin,
+                                  const std::vector<cryptonote::BridgeChain>& chains);
+  std::string bridge_missing_pins(cryptonote::network_type nettype);
+
   struct checkpoint_participation_entry
   {
     uint64_t height = INVALID_HEIGHT;
