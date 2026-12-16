@@ -116,7 +116,7 @@ cmd_node() {
   install_file "$tmp" "$dkg" 0640 "root:$USER_NAME"
   printf '%s\n' "BRIDGE_SIGNER_ROLE=standby" "BRIDGE_SIGNER_SHARE_DIR=$base/shares-standby" \
     "BRIDGE_SIGNER_PROMOTE_TO=$base/shares" "BRIDGE_SIGNER_MESH_PORT_BASE=8000" \
-    "BRIDGE_SIGNER_STATUS_LISTEN=127.0.0.1:9102" "BRIDGE_SIGNER_OUTAGE_WINDOW_SECS=600" > "$tmp"
+    "BRIDGE_SIGNER_STATUS_LISTEN=127.0.0.1:9102" "BRIDGE_SIGNER_OUTAGE_WINDOW_SECS=3600" > "$tmp"
   install_file "$tmp" "$standby" 0640 "root:$USER_NAME"
   rm -f "$tmp"
 

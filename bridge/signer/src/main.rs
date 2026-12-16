@@ -4044,37 +4044,83 @@ impl TakeoverReader {
 }
 
 /// Standby role: refresh whether this node sees the live key failing. A deposit seen final
-/// at least `window` ago and still unminted on its chain is that evidence; minted ones are
-/// dropped. Each standby member judges this from its own daemon and RPCs, so a begin needs
-/// `threshold` members who each saw it.
+/// at least `window` ago and still unminted on its chain is that evidence, unless a later
+/// deposit was minted or something other than the live key stops its mint (see
+/// `OutageWatch`). Each standby member judges this from its own daemon and RPCs, so a begin
+/// needs `threshold` members who each saw it.
 #[cfg(feature = "serve-live")]
 fn update_outage(
     reader: &TakeoverReader,
-    evidence: &mut std::collections::BTreeMap<([u8; 32], u32), (u64, std::time::Instant)>,
+    evidence: &mut beldex_bridge_signer::takeover_guard::OutageWatch,
     minted: &mut beldex_bridge_signer::reconcile::EvmMintReconciler<beldex_bridge_signer::evm_watcher::HttpJsonRpc>,
     window: std::time::Duration,
+    solvency: &dyn Fn() -> Result<(Vec<beldex_bridge_signer::solvency::Problem>, String), String>,
 ) {
     use beldex_bridge_signer::reconcile::DutyReconciler;
-    let mut stuck: Option<([u8; 32], u32, u64, u64)> = None;
-    evidence.retain(|(txid, idx), (chain, seen)| {
-        let d = beldex_bridge_signer::orchestrator::Duty::Mint(beldex_bridge_signer::watch::MintEvent {
-            beldex_txid: *txid,
-            output_index: *idx,
-            dst_chain: beldex_bridge_signer::chain_registry::ChainId(*chain),
-            to: [0u8; 20],
-            amount: 0,
-        });
-        match minted.is_settled(&d) {
-            Some(true) => false,
-            Some(false) => {
-                if stuck.is_none() && seen.elapsed() >= window {
-                    stuck = Some((*txid, *idx, *chain, seen.elapsed().as_secs()));
-                }
-                true
+    // What stops a mint on each chain besides the live key, read once per look and only when
+    // a deposit is unminted past the window: (paused, minted in this window, window cap).
+    let mut gates: std::collections::BTreeMap<u64, Result<(bool, u128, u128), String>> = Default::default();
+    let mut solvent: Option<Result<Option<String>, String>> = None;
+    let read_gates = |chain: u64| -> Result<(bool, u128, u128), String> {
+        let (_, client, contract) =
+            reader.evm.iter().find(|(id, _, _)| *id == chain).ok_or(format!("chain {chain} is not configured"))?;
+        let num = |getter: &str| -> Result<u128, String> {
+            let w = TakeoverReader::word(client, contract, getter)?;
+            Ok(if w[..16].iter().any(|b| *b != 0) { u128::MAX } else { u128::from_be_bytes(w[16..].try_into().expect("16 bytes")) })
+        };
+        let paused = num("paused()")? != 0;
+        // The contract's fixed window: a window id behind the current one means nothing minted yet.
+        let epoch = num("epochSeconds()")?.max(1);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_secs();
+        let in_window = if num("windowId()")? == u128::from(now) / epoch { num("windowMinted()")? } else { 0 };
+        Ok((paused, in_window, num("windowMintCap()")?))
+    };
+    // The key each chain's wBDX mints with now, read once per look and only for a deposit
+    // whose mint was seen signed.
+    let mut live_keys: std::collections::BTreeMap<u64, Result<[u8; 20], String>> = Default::default();
+    let read_live = |chain: u64| -> Result<[u8; 20], String> {
+        let (_, client, contract) =
+            reader.evm.iter().find(|(id, _, _)| *id == chain).ok_or(format!("chain {chain} is not configured"))?;
+        let w = TakeoverReader::word(client, contract, "currentSigner()")?;
+        Ok(w[12..].try_into().expect("20 bytes"))
+    };
+    let look = evidence.look(
+        std::time::Instant::now(),
+        window,
+        |(txid, idx), d| {
+            minted.is_settled(&beldex_bridge_signer::orchestrator::Duty::Mint(beldex_bridge_signer::watch::MintEvent {
+                beldex_txid: *txid,
+                output_index: *idx,
+                dst_chain: beldex_bridge_signer::chain_registry::ChainId(d.chain),
+                to: [0u8; 20],
+                amount: 0,
+            }))
+        },
+        |chain| live_keys.entry(chain).or_insert_with(|| read_live(chain)).clone(),
+        |d| {
+            let (paused, in_window, cap) = gates.entry(d.chain).or_insert_with(|| read_gates(d.chain)).clone()?;
+            if paused {
+                return Ok(Some(format!("the wBDX contract on chain {} is paused", d.chain)));
             }
-            None => true, // unreadable: keep it, decide nothing
-        }
-    });
+            if in_window.saturating_add(d.amount) > cap {
+                return Ok(Some(format!(
+                    "the mint window on chain {} is full ({in_window} of {cap} minted, this deposit is {})",
+                    d.chain, d.amount
+                )));
+            }
+            solvent
+                .get_or_insert_with(|| solvency().map(|(p, _)| p.first().map(|p| format!("the solvency guard holds mints: {p}"))))
+                .clone()
+        },
+    );
+    let Some(look) = look else { return };
+    for note in &look.notes {
+        println!("standby: {note}");
+    }
+    for alarm in &look.alarms {
+        eprintln!("!! standby: {alarm}");
+    }
+    let stuck = look.stuck.map(|((txid, idx), chain, age)| (txid, idx, chain, age.as_secs()));
     let was = reader.outage.replace(stuck.is_some());
     match (was, stuck) {
         (false, Some((txid, idx, chain, age))) => eprintln!(
@@ -4085,6 +4131,39 @@ fn update_outage(
         (true, None) => println!("the live key is minting again: no deposit is unminted past the outage window"),
         _ => {}
     }
+}
+
+/// A mint payload from the bus: the deposit it is for and the key that signed it, when it is
+/// for this node's wBDX on that chain and its signature recovers as the contract's would.
+#[cfg(feature = "serve-live")]
+fn signed_mint(
+    payload: &str,
+    contracts: &std::collections::BTreeMap<u64, [u8; 20]>,
+) -> Option<(beldex_bridge_signer::takeover_guard::DepositKey, [u8; 20])> {
+    let v: serde_json::Value = serde_json::from_str(payload).ok()?;
+    if v.get("kind")?.as_str()? != "mint" {
+        return None;
+    }
+    let bytes = |f: &str, n: usize| -> Option<Vec<u8>> {
+        let h = v.get(f)?.as_str()?;
+        let h = h.strip_prefix("0x").unwrap_or(h);
+        (h.len() == 2 * n && h.is_ascii())
+            .then(|| (0..n).map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).ok()).collect::<Option<Vec<u8>>>())?
+    };
+    let chain = v.get("chain_id")?.as_u64()?;
+    let contract: [u8; 20] = bytes("contract", 20)?.try_into().ok()?;
+    if contracts.get(&chain) != Some(&contract) {
+        return None;
+    }
+    let ev = beldex_bridge_signer::watch::MintEvent {
+        beldex_txid: bytes("beldex_txid", 32)?.try_into().ok()?,
+        output_index: u32::try_from(v.get("output_index")?.as_u64()?).ok()?,
+        dst_chain: beldex_bridge_signer::chain_registry::ChainId(chain),
+        to: bytes("to", 20)?.try_into().ok()?,
+        amount: v.get("amount")?.as_str()?.parse().ok()?,
+    };
+    let signer = beldex_bridge_signer::aggregate_signature::pevm_signer(&ev.mint_preimage(contract), &bytes("sig", 65)?)?;
+    Some(((ev.beldex_txid, ev.output_index), signer))
 }
 
 /// Standby role, optional: a small deposit to the bridge every so often while none is
@@ -5597,12 +5676,12 @@ where
     // Standby role: the deposits seen final and when, as evidence of whether the live key
     // still mints (update_outage), and the optional probe deposit that creates such evidence
     // when the bridge is idle.
-    let mut evidence: BTreeMap<([u8; 32], u32), (u64, std::time::Instant)> = BTreeMap::new();
+    let mut evidence = beldex_bridge_signer::takeover_guard::OutageWatch::default();
     let mut evidence_reconciler = EvmMintReconciler {
         chains: configs.iter().map(|c| (c.chain_id, (HttpJsonRpc::new(c.rpc_url.clone()), c.contract))).collect(),
     };
     let outage_window = std::time::Duration::from_secs(
-        std::env::var("BRIDGE_SIGNER_OUTAGE_WINDOW_SECS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(600),
+        std::env::var("BRIDGE_SIGNER_OUTAGE_WINDOW_SECS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3600),
     );
     let probe = if standby_role { ProbeDeposit::from_env(release_gateway.clone(), beldexd_rpc) } else { None };
     let mut last_probe: Option<std::time::Instant> = None;
@@ -5630,12 +5709,11 @@ where
         configs.iter().map(|c| (c.chain_id, (HttpJsonRpc::new(c.rpc_url.clone()), c.contract))).collect();
     // The bus the incoming committee publishes its activations to (the mint bus). A standby
     // signer hands nothing off: its key is not the live one, and a rotateSigner it signed would
-    // only be refused (and could be relayed ahead of the live committee's).
-    let mut activation_subs: Vec<_> = if standby_role {
-        Vec::new()
-    } else {
-        bus_endpoints(&activation_bus).into_iter().map(beldex_bridge_signer::omq_client::OmqMintSubscriber::new).collect()
-    };
+    // only be refused (and could be relayed ahead of the live committee's). It reads the same
+    // bus only to see which key signed each mint (update_outage).
+    let mut activation_subs: Vec<_> =
+        bus_endpoints(&activation_bus).into_iter().map(beldex_bridge_signer::omq_client::OmqMintSubscriber::new).collect();
+    let mint_contracts: BTreeMap<u64, [u8; 20]> = configs.iter().map(|c| (c.chain_id, c.contract)).collect();
     let rotation_contracts = done_contracts_for_rotation;
 
     let mut ticks = 0u64;
@@ -5977,7 +6055,7 @@ where
                 }
             }
             if standby_role {
-                update_outage(&takeover, &mut evidence, &mut evidence_reconciler, outage_window);
+                update_outage(&takeover, &mut evidence, &mut evidence_reconciler, outage_window, &solvency_check);
                 if let Some(p) = &probe {
                     p.maybe_probe(evidence.is_empty(), &mut last_probe);
                 }
@@ -6035,7 +6113,7 @@ where
             // A standby signs no mint or release; it watches deposits only to see whether the
             // live key is minting them (update_outage).
             for m in src.poll_mints() {
-                evidence.entry((m.beldex_txid, m.output_index)).or_insert((m.dst_chain.0, std::time::Instant::now()));
+                evidence.saw((m.beldex_txid, m.output_index), m.dst_chain.0, m.amount, std::time::Instant::now());
             }
             let _ = src.poll_releases();
         }
@@ -6101,6 +6179,13 @@ where
         for sub in activation_subs.iter_mut() {
             while let Ok(Some(p)) = sub.poll(std::time::Duration::from_millis(20)) {
                 arrived.push(p);
+            }
+        }
+        if standby_role {
+            for p in std::mem::take(&mut arrived) {
+                if let Some((deposit, signer)) = signed_mint(&p, &mint_contracts) {
+                    evidence.signed_by(deposit, signer);
+                }
             }
         }
         for p in arrived {
@@ -7120,5 +7205,43 @@ mod status_board_tests {
         assert_eq!(v["role"], "test");
         assert_eq!(v["key_epoch"], 7);
         assert!(v["problems"]["stalled"].is_string());
+    }
+}
+
+#[cfg(all(test, feature = "serve-live"))]
+mod signed_mint_tests {
+    use super::signed_mint;
+    use beldex_bridge_signer::aggregate_signature::eth_address;
+    use beldex_bridge_signer::live_backend::mint_relay_payload_json;
+    use beldex_bridge_signer::watch::MintEvent;
+    use k256::ecdsa::SigningKey;
+    use sha3::{Digest, Keccak256};
+
+    #[test]
+    fn a_bus_payload_names_its_deposit_and_the_key_that_signed_it() {
+        let sk = SigningKey::from_slice(&[7; 32]).unwrap();
+        let contract = [0x44; 20];
+        let ev = MintEvent {
+            beldex_txid: [0x01; 32],
+            output_index: 1,
+            dst_chain: beldex_bridge_signer::chain_registry::ChainId(97),
+            to: [0x11; 20],
+            amount: 5_000_000_000,
+        };
+        let (sig, rec) = sk.sign_digest_recoverable(Keccak256::new_with_prefix(ev.mint_preimage(contract))).unwrap();
+        let mut sig = sig.to_bytes().to_vec();
+        sig.push(27 + rec.to_byte());
+        let payload = mint_relay_payload_json(&ev, contract, &sig);
+        let ours = [(97u64, contract)].into_iter().collect();
+
+        let signer = eth_address(sk.verifying_key());
+        assert_eq!(signed_mint(&payload, &ours), Some((([0x01; 32], 1), signer)));
+        // Another contract's mint, or another kind of payload, is not this bridge's.
+        let theirs = [(97u64, [0x55; 20])].into_iter().collect();
+        assert_eq!(signed_mint(&payload, &theirs), None);
+        assert_eq!(signed_mint(r#"{"kind":"rotate","chain_id":97}"#, &ours), None);
+        // A payload whose fields were changed recovers some other key, never the signer's.
+        let tampered = payload.replace("5000000000", "6000000000");
+        assert_ne!(signed_mint(&tampered, &ours).map(|s| s.1), Some(signer));
     }
 }

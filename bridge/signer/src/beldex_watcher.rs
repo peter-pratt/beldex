@@ -156,6 +156,9 @@ pub enum UnresolvedReason {
     UnknownChain(u64),
     /// The amount exceeds the chain's per-tx maximum.
     OverPerTxMax { amount: u128, max: u128 },
+    /// The memo names the zero EVM address. The token refuses to mint to it, so a signed
+    /// mint would only revert; the wallets refuse it, but a hand-built deposit can carry it.
+    ZeroRecipient,
 }
 
 /// The result of resolving a finalized deposit against the chain registry.
@@ -180,6 +183,9 @@ pub fn resolve_mint(deposit: &DepositRecord, registry: &ChainRegistry) -> Resolu
         Ok(m) => m,
         Err(e) => return unresolved(UnresolvedReason::BadMemo(e)),
     };
+    if memo.evm_addr == [0u8; 20] {
+        return unresolved(UnresolvedReason::ZeroRecipient);
+    }
     let chain = ChainId(memo.chain_id);
     if !registry.is_known(chain) {
         return unresolved(UnresolvedReason::UnknownChain(memo.chain_id));
@@ -588,6 +594,12 @@ mod tests {
         assert!(matches!(
             resolve_mint(&dep(5000, Some(memo)), &reg),
             Resolution::Unresolved { reason: UnresolvedReason::OverPerTxMax { .. }, .. }
+        ));
+        // The zero EVM address → held: the token's mint to it always reverts.
+        let zero = BridgeMemo { chain_id: 1, evm_addr: [0u8; 20] }.encode();
+        assert!(matches!(
+            resolve_mint(&dep(500, Some(zero)), &reg),
+            Resolution::Unresolved { reason: UnresolvedReason::ZeroRecipient, .. }
         ));
     }
 
