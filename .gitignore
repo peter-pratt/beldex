@@ -133,4 +133,6 @@ contrib/brew/Brewfile.lock.json
 /utils/local-devnet/gateway.env
 /utils/local-devnet/devnet-bridge.env
 /utils/local-devnet/.gateway-secret.pending
+.env
+*.env
 scripts/.venv/
