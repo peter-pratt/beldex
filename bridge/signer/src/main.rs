@@ -155,6 +155,9 @@ struct DkgRun {
     epoch: Option<u64>,
     /// The standby round whose committee makes this key, instead of the current epoch's.
     standby_round: Option<u64>,
+    /// No phase runs past this: a standby round's key done later could not be attested, and
+    /// its members must be free to check in to the next round.
+    deadline: Option<std::time::Instant>,
 }
 
 /// `dkg` subcommand: fetch the live committee and run the `Pgw` FROST DKG across
@@ -168,12 +171,12 @@ fn run_dkg(cfg: &Config) -> Result<(), String> {
     let share_dir = std::env::var("BRIDGE_SIGNER_SHARE_DIR").ok();
     // This directory is the operator's and is kept, whatever the run's result.
     let evidence = beldex_bridge_signer::detect::evidence_dir(std::path::Path::new(share_dir.as_deref().unwrap_or(".")));
-    run_dkg_into(cfg, share_dir.as_deref(), evidence, key_generation, None)
+    run_dkg_into(cfg, share_dir.as_deref(), evidence, key_generation, None, None)
 }
 
 /// The DKG itself: shares written to `share_dir` (none kept without one), execution ids
 /// derived from the committee and `key_generation`. By the current epoch's committee, or with
-/// `standby_round` by that standby round's.
+/// `standby_round` by that standby round's, each phase ending by `deadline` if one is given.
 #[cfg(feature = "live-dkg")]
 fn run_dkg_into(
     cfg: &Config,
@@ -181,6 +184,7 @@ fn run_dkg_into(
     evidence_dir: std::path::PathBuf,
     key_generation: u32,
     standby_round: Option<u64>,
+    deadline: Option<std::time::Instant>,
 ) -> Result<(), String> {
     let run = DkgRun {
         key_generation,
@@ -197,6 +201,7 @@ fn run_dkg_into(
         evidence_dir,
         epoch: None,
         standby_round,
+        deadline,
     };
     run_dkg_with(cfg, &run)
 }
@@ -312,6 +317,21 @@ fn members_that_cannot_accuse(_: &Config, _: &beldex_bridge_signer::committee::C
     Vec::new()
 }
 
+/// How long a DKG phase starting at `now` may take: the run's timeout, or less if the run's
+/// deadline comes first. Err once the deadline has passed.
+#[cfg(feature = "live-dkg")]
+fn phase_time(
+    timeout: std::time::Duration,
+    deadline: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> Result<std::time::Duration, String> {
+    match deadline.map(|d| d.saturating_duration_since(now)) {
+        None => Ok(timeout),
+        Some(left) if left.is_zero() => Err("out of time: the standby round's attestation window is closing".into()),
+        Some(left) => Ok(timeout.min(left)),
+    }
+}
+
 #[cfg(feature = "live-dkg")]
 fn run_dkg_with(cfg: &Config, run: &DkgRun) -> Result<(), String> {
     use beldex_bridge_signer::dkg_driver::live::{run_live_capture_with_accusations, MeshIdentity, PeerTransportAddr};
@@ -419,6 +439,7 @@ fn run_dkg_with(cfg: &Config, run: &DkgRun) -> Result<(), String> {
 
     let key_generation: u32 = run.key_generation;
     let timeout: Duration = run.timeout;
+    let phase_timeout = || phase_time(timeout, run.deadline, std::time::Instant::now());
     // Channel encryption. Production: CURVE (needs libzmq built with CURVE). Set
     // BRIDGE_SIGNER_MESH_USE_CURVE=false for a libzmq without CURVE — plain sockets,
     // but per-message ed25519 auth (S4) stays on.
@@ -592,7 +613,7 @@ fn run_dkg_with(cfg: &Config, run: &DkgRun) -> Result<(), String> {
             .as_mut()
             .map(|c| beldex_bridge_signer::dkg_driver::DkgAccusations::new(c, &check));
         let (result, reports) = run_live_capture_with_accusations(
-            &committee, self_index, key_generation, &identity, &peers, use_curve, &mut rng, timeout, accusations,
+            &committee, self_index, key_generation, &identity, &peers, use_curve, &mut rng, phase_timeout()?, accusations,
         );
         for r in &reports {
             submit_dkg_accusation(&client, &slash_policy, &run.evidence_dir, "dkg", "sent a bad key-generation package", r);
@@ -687,7 +708,7 @@ fn run_dkg_with(cfg: &Config, run: &DkgRun) -> Result<(), String> {
 
             println!("running Pevm cggmp21 keygen over the mesh (key generation {key_generation})…");
             let (x33, incomplete_blob) = match run_cggmp21_keygen_over_transport(
-                &committee, self_index, key_generation, &mut transport, timeout,
+                &committee, self_index, key_generation, &mut transport, phase_timeout()?,
             ) {
                 Ok(v) => v,
                 Err(e) => return Err(pevm_failed("keygen", e, &mut transport)),
@@ -717,7 +738,7 @@ fn run_dkg_with(cfg: &Config, run: &DkgRun) -> Result<(), String> {
             // signing driver needs. This is the slow safe-prime phase.
             println!("running Pevm aux-info generation over the mesh…");
             let aux_blob = match run_cggmp21_aux_over_transport(
-                &committee, self_index, key_generation, &mut transport, timeout,
+                &committee, self_index, key_generation, &mut transport, phase_timeout()?,
             ) {
                 Ok(v) => v,
                 Err(e) => return Err(pevm_failed("aux-info", e, &mut transport)),
@@ -739,7 +760,7 @@ fn run_dkg_with(cfg: &Config, run: &DkgRun) -> Result<(), String> {
                 let signer = beldex_bridge_signer::wire_auth::LibsodiumSigner { sk64: ed25519_secret };
                 let cert = beldex_bridge_signer::dkg_driver::confirm_key(
                     &committee, self_index, key_generation, vk, &pevm, &signer,
-                    &beldex_bridge_signer::wire_auth::LibsodiumEd25519, &mut transport, timeout,
+                    &beldex_bridge_signer::wire_auth::LibsodiumEd25519, &mut transport, phase_timeout()?,
                 )
                 .map_err(|e| format!("key confirmation failed: {e:?}"))?;
                 println!("all {} members confirmed they hold this key", committee.size());
@@ -1135,6 +1156,7 @@ fn run_dkg_auto(cfg: &Config) -> Result<(), String> {
             evidence_dir: beldex_bridge_signer::detect::keygen_evidence_dir(&work),
             epoch: Some(epoch),
             standby_round: None,
+            deadline: None,
         };
         // A DKG holds this loop for up to its timeout: say so, and that it is not stuck.
         status!(set("dkg_running", format!("epoch {epoch} attempt {k} since height {tip}")));
@@ -4238,6 +4260,10 @@ impl ProbeDeposit {
     }
 }
 
+// TARGET_BLOCK_TIME in the daemon's cryptonote_config.h.
+#[cfg(feature = "serve-live")]
+const BLOCK_SECS: u64 = 30;
+
 /// A standby signer with no share set generates the next standby itself, with the committee
 /// of a standby round. Consensus draws a round only while a standby is due. Each drawn member
 /// first checks in (key_attestation::standby_round_due): one transaction, signed with its signer
@@ -4258,6 +4284,9 @@ struct AutoStandbyDkg {
 
 #[cfg(feature = "serve-live")]
 impl AutoStandbyDkg {
+    /// Blocks left for the key's attestations to land: one sweep (a minute) and a block.
+    const ATTEST_BLOCKS: u64 = 2;
+
     fn say(&mut self, why: String) {
         if why != self.last_reason {
             println!("  {why}");
@@ -4317,12 +4346,17 @@ impl AutoStandbyDkg {
                 }
                 _ => {}
             }
+            let Some(left) = Self::time_left(view.height, round, view.round_window) else {
+                println!("  standby round {round}: too late in the round to generate a key it could attest; next round");
+                return;
+            };
             // Ends with the round, as before check-ins: logs and tools find the round there.
             println!(
                 "NO STANDBY: {checked_in} of {drawn} members checked in; generating the next standby key \
                  with the committee of standby round {round}"
             );
-            return Self::generate(cfg, share_dir, round);
+            println!("  it must be done within {}s, while the round can still attest it", left.as_secs());
+            return Self::generate(cfg, share_dir, round, std::time::Instant::now() + left);
         }
 
         let round = match ka::standby_round_due(&view) {
@@ -4408,7 +4442,16 @@ impl AutoStandbyDkg {
         Ok(reply.get("tx_hash").and_then(serde_json::Value::as_str).unwrap_or("?").to_string())
     }
 
-    fn generate(cfg: &Config, share_dir: &std::path::Path, round: u64) {
+    /// The time a key generation for `round` may take from `height`: until ATTEST_BLOCKS before
+    /// the round stops taking attestations. A key done later could not land them in time, and
+    /// its members would still be busy when the next round takes check-ins. None once that has come.
+    fn time_left(height: u64, round: u64, round_window: u64) -> Option<std::time::Duration> {
+        let end = (round + round_window).saturating_sub(Self::ATTEST_BLOCKS);
+        let blocks = end.checked_sub(height).filter(|b| *b > 0)?;
+        Some(std::time::Duration::from_secs(blocks * BLOCK_SECS))
+    }
+
+    fn generate(cfg: &Config, share_dir: &std::path::Path, round: u64, deadline: std::time::Instant) {
         let now = beldex_bridge_signer::release_outbox::now_secs();
         let Ok(keygen) = u32::try_from(round) else { return };
         let staging = std::path::PathBuf::from(format!("{}.dkg-{keygen}", share_dir.display()));
@@ -4416,7 +4459,7 @@ impl AutoStandbyDkg {
         let result = match staging.to_str() {
             Some(dir) => {
                 let evidence = beldex_bridge_signer::detect::keygen_evidence_dir(&staging);
-                run_dkg_into(cfg, Some(dir), evidence, keygen, Some(round))
+                run_dkg_into(cfg, Some(dir), evidence, keygen, Some(round), Some(deadline))
             }
             None => Err("the share directory's path is not UTF-8".into()),
         };
@@ -4549,8 +4592,9 @@ where
         let mut auto = AutoStandbyDkg { last_round: 0, last_reason: String::new(), checked_in: None };
         while beldex_bridge_signer::share_watch::fingerprint(&share_dir).is_none() {
             status.set("state", "no share set yet: waiting for one");
-            // A standby DKG holds this loop for up to its timeout.
-            status.beat(std::time::Duration::from_secs(if auto_dkg { 1200 } else { poll_secs.max(1) * 10 }));
+            // A standby DKG holds this loop until its round stops taking attestations (30 minutes
+            // on mainnet).
+            status.beat(std::time::Duration::from_secs(if auto_dkg { 1800 } else { poll_secs.max(1) * 10 }));
             if !standby_role {
                 if let Some(m) = install_successor(&key_probe, &share_dir)? {
                     println!("{m}");
@@ -5337,8 +5381,6 @@ where
         coord.stage_timeout_ticks = t;
     }
     coord.hold = solvency_guard.hold().map(str::to_string);
-    // TARGET_BLOCK_TIME in the daemon's cryptonote_config.h.
-    const BLOCK_SECS: u64 = 30;
     let open_every_blocks = OpenGate::blocks_for(coord.committee.size(), coord.committee.threshold, coord.stage_timeout_ticks, poll_secs, BLOCK_SECS);
     coord.open_gate = Some(OpenGate::new(open_every_blocks));
     // Record before send, the duplicate-instance watch and the startup quiet period (guide 7.1,
@@ -7243,5 +7285,37 @@ mod signed_mint_tests {
         // A payload whose fields were changed recovers some other key, never the signer's.
         let tampered = payload.replace("5000000000", "6000000000");
         assert_ne!(signed_mint(&tampered, &ours).map(|s| s.1), Some(signer));
+    }
+}
+
+#[cfg(all(test, feature = "serve-live"))]
+mod standby_deadline_tests {
+    use super::{phase_time, AutoStandbyDkg};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_phase_gets_its_timeout_or_only_the_time_left() {
+        let (now, t) = (Instant::now(), Duration::from_secs(300));
+        // An epoch DKG has no deadline: every phase gets the whole timeout.
+        assert_eq!(phase_time(t, None, now), Ok(t));
+        assert_eq!(phase_time(t, Some(now + Duration::from_secs(900)), now), Ok(t));
+        // A standby run started late gets only what is left of its round.
+        assert_eq!(phase_time(t, Some(now + Duration::from_secs(90)), now), Ok(Duration::from_secs(90)));
+        assert!(phase_time(t, Some(now), now).is_err());
+        assert!(phase_time(t, Some(now), now + Duration::from_secs(5)).is_err());
+    }
+
+    #[test]
+    fn a_standby_run_ends_before_the_next_round_takes_check_ins() {
+        // Testnet: a 30-block round taking attestations for 30 blocks, check-ins in its first 4.
+        let (round, window) = (1_000, 30);
+        // Started as check-ins close: until two blocks before the window shuts (24 blocks).
+        assert_eq!(AutoStandbyDkg::time_left(round + 4, round, window), Some(Duration::from_secs(24 * 30)));
+        assert_eq!(AutoStandbyDkg::time_left(round + 27, round, window), Some(Duration::from_secs(30)));
+        // Too late: a key done now could not be attested.
+        assert_eq!(AutoStandbyDkg::time_left(round + 28, round, window), None);
+        assert_eq!(AutoStandbyDkg::time_left(round + 40, round, window), None);
+        // Mainnet: 60-block rounds leave 54 blocks from the close of check-ins.
+        assert_eq!(AutoStandbyDkg::time_left(round + 4, round, 60), Some(Duration::from_secs(54 * 30)));
     }
 }
