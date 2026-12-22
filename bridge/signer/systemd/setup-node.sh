@@ -92,6 +92,41 @@ check_daemon() {
   fi
 }
 
+# Probe deposits (the standby env $1): a quiet testnet would otherwise never show a dead live
+# key, so they must be on there. The signer leaves them off, without a word, if one value is
+# missing. $2 is the daemon's RPC URL, $3 the seat's EVM_CHAINS.
+check_probe() {
+  local f="$1" every chain addr net="" was="$FAILED"
+  FAILED=0
+  # A file from before the probe lines has none: envval then fails, which set -e must not see.
+  every="$(envval "$f" BRIDGE_SIGNER_PROBE_EVERY_SECS)" || true
+  if [ -z "$every" ] || [ "$every" = 0 ]; then
+    command -v curl >/dev/null && net="$(curl -s -m 5 "${2%/}/json_rpc" -H 'Content-Type: application/json' \
+      -d '{"jsonrpc":"2.0","id":"0","method":"get_info"}' | grep -o '"nettype": *"[a-z]*"' | grep -o '[a-z]*"$' | tr -d '"')" || true
+    if [ "$net" = testnet ]; then
+      bad "$f: probe deposits are off; on testnet set BRIDGE_SIGNER_PROBE_EVERY_SECS=3600 and the other PROBE lines"
+    else
+      ok "probe deposits off (${net:-network unknown})"
+    fi
+    FAILED=$(( was | FAILED )); return
+  fi
+  [[ "$every" =~ ^[0-9]+$ ]] || bad "$f: BRIDGE_SIGNER_PROBE_EVERY_SECS=$every is not a number of seconds"
+  grep -qE '^BRIDGE_SIGNER_PROBE_WALLET_RPC=.' "$f" || bad "$f: BRIDGE_SIGNER_PROBE_WALLET_RPC is not set"
+  chain="$(envval "$f" BRIDGE_SIGNER_PROBE_CHAIN_ID)" || true
+  if ! [[ "$chain" =~ ^[0-9]+$ ]]; then
+    bad "$f: BRIDGE_SIGNER_PROBE_CHAIN_ID is not set"
+  elif command -v python3 >/dev/null && ! python3 -c 'import json,sys; sys.exit(not any(str(c.get("chain_id"))==sys.argv[2] for c in json.loads(sys.argv[1])))' "$3" "$chain" 2>/dev/null; then
+    bad "$f: BRIDGE_SIGNER_PROBE_CHAIN_ID=$chain is not in BRIDGE_SIGNER_EVM_CHAINS"
+  fi
+  addr="$(envval "$f" BRIDGE_SIGNER_PROBE_EVM_ADDRESS)" || true
+  if ! [[ "$addr" =~ ^0x[0-9a-fA-F]{40}$ ]] || [[ "$addr" =~ ^0x0{40}$ ]]; then
+    bad "$f: BRIDGE_SIGNER_PROBE_EVM_ADDRESS '${addr}' is not an EVM address (0x and 40 hex, not zero)"
+  fi
+  check_secret_file "$(envval "$f" BRIDGE_SIGNER_PROBE_WALLET_LOGIN_FILE)" "$USER_NAME" "probe wallet login"
+  [ "$FAILED" = 0 ] && ok "probe deposits every ${every}s, minted on chain $chain to $addr"
+  FAILED=$(( was | FAILED ))
+}
+
 cmd_node() {
   need_root; local seat="$1"; seat_ok "$seat"
   ensure_user
@@ -117,7 +152,10 @@ cmd_node() {
   printf '%s\n' "BRIDGE_SIGNER_ROLE=standby" "BRIDGE_SIGNER_SHARE_DIR=$base/shares-standby" \
     "BRIDGE_SIGNER_PROMOTE_TO=$base/shares" "BRIDGE_SIGNER_MESH_PORT_BASE=8000" \
     "BRIDGE_SIGNER_STATUS_LISTEN=127.0.0.1:9102" "BRIDGE_SIGNER_OUTAGE_WINDOW_SECS=3600" \
-    "BRIDGE_SIGNER_DKG_TIMEOUT_SECS=300" > "$tmp"
+    "BRIDGE_SIGNER_DKG_TIMEOUT_SECS=300" "BRIDGE_SIGNER_PROBE_EVERY_SECS=" \
+    "BRIDGE_SIGNER_PROBE_WALLET_RPC=http://127.0.0.1:19092/json_rpc" \
+    "BRIDGE_SIGNER_PROBE_WALLET_LOGIN_FILE=$ETC/bridge-fee-wallet-$seat.login" \
+    "BRIDGE_SIGNER_PROBE_CHAIN_ID=" "BRIDGE_SIGNER_PROBE_EVM_ADDRESS=" > "$tmp"
   install_file "$tmp" "$standby" 0640 "root:$USER_NAME"
   rm -f "$tmp"
 
@@ -138,9 +176,11 @@ cmd_node() {
 Next, for seat $seat:
   1. Fill in $env (every <...>), and for testnet set
      BRIDGE_SIGNER_BRIDGE_EPOCH_BLOCKS=360 and BRIDGE_SIGNER_COMMITTEE_THRESHOLD=3.
+     On testnet, also turn on probe deposits in $standby: BRIDGE_SIGNER_PROBE_EVERY_SECS=3600,
+     BRIDGE_SIGNER_PROBE_CHAIN_ID=97 and BRIDGE_SIGNER_PROBE_EVM_ADDRESS (the team's probe address).
   2. Start the seat's fee wallet (beldex-wallet-rpc --rpc-login user:password --rpc-bind-ip 127.0.0.1),
-     fund it with a little BDX, and put user:password in $ETC/bridge-fee-wallet-$seat.login
-     (owner $USER_NAME, mode 600).
+     fund it with a little BDX (on testnet, also up to 24 BDX a day for the probes), and put
+     user:password in $ETC/bridge-fee-wallet-$seat.login (owner $USER_NAME, mode 600).
   3. Open the mesh ports to the other seats: 6000-6299 (live), 7000-7399 (key making:
      the DKG on 7000/7100, the activation signature on 7300), 8000-8299 (standby).
   4. sudo $0 check $seat
@@ -194,12 +234,14 @@ cmd_check() {
   done
   grep -q depth_only_finality "$env" 2>/dev/null && bad "depth_only_finality is a test-network setting: remove it"
   check_json BRIDGE_SIGNER_EVM_CHAINS "$(envval "$env" BRIDGE_SIGNER_EVM_CHAINS)"
+  check_probe "$ETC/bridge-standby-$seat.env" "$(envval "$env" BRIDGE_SIGNER_BELDEXD_RPC_URL)" \
+    "$(envval "$env" BRIDGE_SIGNER_EVM_CHAINS)"
   check_secret_file "$ETC/bridge-share-$seat.key" root "share key"
   check_secret_file "$(envval "$env" BRIDGE_SIGNER_ACK_WALLET_LOGIN_FILE)" "$USER_NAME" "fee wallet login"
-  local mn; mn="$(envval "$env" BRIDGE_SIGNER_MN_KEY_FILE)"
+  local mn; mn="$(envval "$env" BRIDGE_SIGNER_MN_KEY_FILE)" || true
   if [ -n "$mn" ] && sudo -u "$USER_NAME" test -r "$mn"; then ok "MN key $mn readable by $USER_NAME"
   else bad "MN key ${mn:-(not set)} is not readable by $USER_NAME"; fi
-  local share; share="$(envval "$env" BRIDGE_SIGNER_SHARE_DIR)"
+  local share; share="$(envval "$env" BRIDGE_SIGNER_SHARE_DIR)" || true
   case "$share" in "/var/lib/beldex/"*) ok "share dir $share" ;; *) bad "share dir ${share:-(not set)} must be under /var/lib/beldex (the units may write only there)" ;; esac
   check_daemon "$(envval "$env" BRIDGE_SIGNER_BELDEXD_RPC_URL)"
   [ "$FAILED" = 0 ] && echo "seat $seat: ready to start" || { echo "seat $seat: fix the !! lines first"; exit 1; }
