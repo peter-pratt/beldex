@@ -179,7 +179,7 @@ Next, for seat $seat:
      On testnet, also turn on probe deposits in $standby: BRIDGE_SIGNER_PROBE_EVERY_SECS=3600,
      BRIDGE_SIGNER_PROBE_CHAIN_ID=97 and BRIDGE_SIGNER_PROBE_EVM_ADDRESS (the team's probe address).
   2. Start the seat's fee wallet (beldex-wallet-rpc --rpc-login user:password --rpc-bind-ip 127.0.0.1),
-     fund it with a little BDX (on testnet, also up to 24 BDX a day for the probes), and put
+     fund it with a little BDX (on testnet, also about 5 BDX a day for the probes), and put
      user:password in $ETC/bridge-fee-wallet-$seat.login (owner $USER_NAME, mode 600).
   3. Open the mesh ports to the other seats: 6000-6299 (live), 7000-7399 (key making:
      the DKG on 7000/7100, the activation signature on 7300), 8000-8299 (standby).

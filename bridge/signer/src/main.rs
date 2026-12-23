@@ -4188,6 +4188,18 @@ fn signed_mint(
     Some(((ev.beldex_txid, ev.output_index), signer))
 }
 
+/// Standby members that send a probe in each period, in turn (see [`probe_turn`]).
+#[cfg(feature = "serve-live")]
+const PROBE_MEMBERS: usize = 2;
+
+/// Whether member `me` of `n` sends the probe of `period`: [`PROBE_MEMBERS`] of them a period,
+/// moving on by one each period, so every member probes as often and one that is offline or
+/// out of funds does not stop the probes.
+#[cfg(feature = "serve-live")]
+fn probe_turn(me: usize, n: usize, period: u64) -> bool {
+    n > 0 && (me as u64 + period) % (n as u64) < (PROBE_MEMBERS.min(n) as u64)
+}
+
 /// Standby role, optional: a small deposit to the bridge every so often while none is
 /// pending, so the live key's failure shows even when nobody is using the bridge. It mints
 /// to the configured address like any deposit, so it costs only the fees.
@@ -4231,12 +4243,15 @@ impl ProbeDeposit {
         })
     }
 
-    fn maybe_probe(&self, idle: bool, last: &mut Option<std::time::Instant>) {
+    /// At most once a period of `every`, counted from the same clock on every member, and only
+    /// in this member's turn (`me` of `n`).
+    fn maybe_probe(&self, idle: bool, me: usize, n: usize, last: &mut Option<u64>) {
         use beldex_bridge_signer::evm_watcher::JsonRpcClient as _;
-        if !idle || last.is_some_and(|t| t.elapsed() < self.every) {
+        let period = beldex_bridge_signer::release_outbox::now_secs() / self.every.as_secs().max(1);
+        if !idle || *last == Some(period) || !probe_turn(me, n, period) {
             return;
         }
-        *last = Some(std::time::Instant::now());
+        *last = Some(period);
         let address = match self.daemon.call("get_gateway_info", serde_json::json!({ "gateway_address": self.gateway })) {
             Ok(info) => info.get("address").and_then(|a| a.as_str()).unwrap_or_default().to_string(),
             Err(e) => {
@@ -5726,7 +5741,7 @@ where
         std::env::var("BRIDGE_SIGNER_OUTAGE_WINDOW_SECS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3600),
     );
     let probe = if standby_role { ProbeDeposit::from_env(release_gateway.clone(), beldexd_rpc) } else { None };
-    let mut last_probe: Option<std::time::Instant> = None;
+    let mut last_probe: Option<u64> = None;
     let mut said_promote = false;
     let supervised = std::env::var("BRIDGE_SIGNER_SUPERVISED").is_ok_and(|v| v.trim() == "1");
     let retire_after = std::time::Duration::from_secs(
@@ -5739,7 +5754,11 @@ where
             "serve: STANDBY role: signs only takeover begin/complete for this share set's key, after \
              this node sees a deposit final for {}s and unminted; probe deposits {}",
             outage_window.as_secs(),
-            if probe.is_some() { "on" } else { "off (BRIDGE_SIGNER_PROBE_*)" }
+            if probe.is_some() {
+                format!("on, sent by {PROBE_MEMBERS} of the standby members each period, in turn")
+            } else {
+                "off (BRIDGE_SIGNER_PROBE_*)".to_string()
+            }
         );
     }
 
@@ -6107,7 +6126,8 @@ where
             if standby_role {
                 update_outage(&takeover, &mut evidence, &mut evidence_reconciler, outage_window, &solvency_check);
                 if let Some(p) = &probe {
-                    p.maybe_probe(evidence.is_empty(), &mut last_probe);
+                    let (me, n) = (usize::from(coord.self_index), coord.committee.size());
+                    p.maybe_probe(evidence.is_empty(), me, n, &mut last_probe);
                 }
             }
             for (c, _) in takeover.wanted() {
@@ -7325,5 +7345,28 @@ mod standby_deadline_tests {
         assert_eq!(AutoStandbyDkg::time_left(round + 40, round, window), None);
         // Mainnet: 60-block rounds leave 54 blocks from the close of check-ins.
         assert_eq!(AutoStandbyDkg::time_left(round + 4, round, 60), Some(Duration::from_secs(54 * 30)));
+    }
+}
+
+#[cfg(all(test, feature = "serve-live"))]
+mod probe_turn_tests {
+    use super::probe_turn;
+
+    #[test]
+    fn two_members_probe_each_period_and_every_member_gets_its_turn() {
+        for n in [5usize, 6, 10, 20] {
+            for period in 0..(3 * n as u64) {
+                let turn = (0..n).filter(|&me| probe_turn(me, n, period)).count();
+                assert_eq!(turn, 2, "n {n} period {period}");
+            }
+            // Over n periods each member probes twice, each time with a different partner.
+            for me in 0..n {
+                let mine = (0..n as u64).filter(|&p| probe_turn(me, n, p)).count();
+                assert_eq!(mine, 2, "n {n} member {me}");
+            }
+        }
+        // A committee of one probes every period; none never does.
+        assert!((0..5).all(|p| probe_turn(0, 1, p)));
+        assert!(!probe_turn(0, 0, 0));
     }
 }
