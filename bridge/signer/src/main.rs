@@ -100,7 +100,26 @@ fn test_network_settings() -> Vec<String> {
     if share_file::key_comes_from_env() {
         v.push("share key read from the environment (BRIDGE_SIGNER_SHARE_KEY)".to_string());
     }
+    if mesh_listen_shift() != 0 {
+        v.push(format!("mesh listen ports shifted by {} (BRIDGE_SIGNER_MESH_LISTEN_SHIFT)", mesh_listen_shift()));
+    }
     v
+}
+
+/// Devnet drills only (the duplicate-instance drill: a second process of one seat on the same
+/// host, approved 2026-12-11): `serve` binds every mesh it listens on this many ports above
+/// its usual port. Peers still send to the seat's usual ports, so nothing reaches the shifted
+/// process; it can only start beside the real one and say it is alive. Refused unless the
+/// daemon confirms a devnet (`test_network_settings`). 0, the default, changes nothing.
+#[cfg(feature = "live-dkg")]
+fn mesh_listen_shift() -> u16 {
+    std::env::var("BRIDGE_SIGNER_MESH_LISTEN_SHIFT").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0)
+}
+
+/// `port` as this process listens on it (see [`mesh_listen_shift`]).
+#[cfg(feature = "live-dkg")]
+fn mesh_listen_port(port: u16) -> u16 {
+    port.checked_add(mesh_listen_shift()).unwrap_or(port)
 }
 
 /// Refuse `settings` unless this node's daemon says it is on a devnet or fakechain. Asks
@@ -129,6 +148,9 @@ struct DkgRun {
     share_dir: Option<String>,
     port_base: Option<u16>,
     timeout: std::time::Duration,
+    /// Where proofs against members are saved. Never inside a `share_dir` that is removed when
+    /// the run fails: a proof only exists when it does.
+    evidence_dir: std::path::PathBuf,
     /// Refuse to run unless the committee is still this epoch's.
     epoch: Option<u64>,
     /// The standby round whose committee makes this key, instead of the current epoch's.
@@ -143,14 +165,23 @@ fn run_dkg(cfg: &Config) -> Result<(), String> {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    run_dkg_into(cfg, std::env::var("BRIDGE_SIGNER_SHARE_DIR").ok().as_deref(), key_generation, None)
+    let share_dir = std::env::var("BRIDGE_SIGNER_SHARE_DIR").ok();
+    // This directory is the operator's and is kept, whatever the run's result.
+    let evidence = beldex_bridge_signer::detect::evidence_dir(std::path::Path::new(share_dir.as_deref().unwrap_or(".")));
+    run_dkg_into(cfg, share_dir.as_deref(), evidence, key_generation, None)
 }
 
 /// The DKG itself: shares written to `share_dir` (none kept without one), execution ids
 /// derived from the committee and `key_generation`. By the current epoch's committee, or with
 /// `standby_round` by that standby round's.
 #[cfg(feature = "live-dkg")]
-fn run_dkg_into(cfg: &Config, share_dir: Option<&str>, key_generation: u32, standby_round: Option<u64>) -> Result<(), String> {
+fn run_dkg_into(
+    cfg: &Config,
+    share_dir: Option<&str>,
+    evidence_dir: std::path::PathBuf,
+    key_generation: u32,
+    standby_round: Option<u64>,
+) -> Result<(), String> {
     let run = DkgRun {
         key_generation,
         share_dir: share_dir.map(str::to_string),
@@ -163,19 +194,137 @@ fn run_dkg_into(cfg: &Config, share_dir: Option<&str>, key_generation: u32, stan
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(900),
         ),
+        evidence_dir,
         epoch: None,
         standby_round,
     };
     run_dkg_with(cfg, &run)
 }
 
+/// A key-generation report that reached t+1 signatures in the run (guide R3: `kind` "dkg";
+/// R5a: "pevm-dkg"): written to `<evidence dir>/accusation-<kind>-<epoch>-<accused>.json`,
+/// and submitted if the policy allows the reason (paid for by `BRIDGE_SIGNER_ACK_WALLET_RPC`'s
+/// wallet when set).
+#[cfg(feature = "live-dkg")]
+fn submit_dkg_accusation(
+    client: &beldex_bridge_signer::omq_client::OmqCommitteeClient,
+    policy: &beldex_bridge_signer::slash_policy::SlashPolicy,
+    dir: &std::path::Path,
+    kind: &str,
+    what: &str,
+    r: &beldex_bridge_signer::slash::SignedSlashReport,
+) {
+    let json = r.to_submission_json();
+    let path = dir.join(format!("accusation-{kind}-{}-{}.json", r.report.epoch, r.report.accused_index));
+    match std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&path, &json)) {
+        Ok(()) => println!(
+            "slash report: member {} {what}; {} members signed it: {}",
+            r.report.accused_index,
+            r.accusers.len(),
+            path.display()
+        ),
+        Err(e) => eprintln!("slash report against member {}: could not save it to {} ({e})", r.report.accused_index, path.display()),
+    }
+    let check = r.report.failing_check.to_u8();
+    if !policy.may_submit(check) {
+        println!("  not submitted: {}", policy.describe());
+        return;
+    }
+    let outcome = client.submit_slash_report(&json).and_then(|reply| pay_for_slash(&reply));
+    match outcome {
+        Ok(m) => println!("  slash report against member {}: {m}", r.report.accused_index),
+        Err(e) => eprintln!("  slash report against member {} not submitted: {e}", r.report.accused_index),
+    }
+}
+
+/// A key-generation equivocation this run proved (R4): saved under `<evidence dir>` and, when
+/// the policy allows the reason, submitted like a key-generation accusation (guide 13 known
+/// limit 3, closed with the human's approval 2026-12-11). One attempt, as for R3: every member
+/// that holds the proof submits it, and the chain takes the first.
+#[cfg(feature = "live-dkg")]
+fn submit_dkg_equivocation(
+    client: &beldex_bridge_signer::omq_client::OmqCommitteeClient,
+    policy: &beldex_bridge_signer::slash_policy::SlashPolicy,
+    dir: &std::path::Path,
+    committee: &beldex_bridge_signer::committee::CommitteeView,
+    c: &beldex_bridge_signer::detect::Conflict,
+) {
+    let out = beldex_bridge_signer::slash_service::keygen_equivocation(c, policy, dir, committee.height, committee.round_height);
+    match &out.saved {
+        Some(Ok(path)) => println!("  proof against member {} (check {}) saved to {}", c.accused, c.check, path.display()),
+        Some(Err(e)) => eprintln!("  proof against member {} (check {}) could not be saved: {e}", c.accused, c.check),
+        None => {}
+    }
+    let Some(r) = out.report else { return };
+    let json = r.to_submission_json();
+    if !out.submit {
+        println!("slash report (not submitted under {}): {json}", policy.describe());
+        return;
+    }
+    match client.submit_slash_report(&json).and_then(|reply| pay_for_slash(&reply)) {
+        Ok(m) => println!("slash report against member {} (check {}): {m}", c.accused, c.check),
+        Err(e) => eprintln!("  slash report against member {} (check {}) not submitted: {e}", c.accused, c.check),
+    }
+}
+
+#[cfg(all(feature = "live-dkg", feature = "evm-watcher"))]
+fn pay_for_slash(reply: &str) -> Result<String, String> {
+    use beldex_bridge_signer::evm_watcher::{HttpJsonRpc, JsonRpcClient};
+    let slash_hex = beldex_bridge_signer::accuse::slash_hex_from_reply(reply).ok_or_else(|| format!("no slash_hex in the daemon's reply {reply}"))?;
+    let nonempty = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+    let Some(url) = nonempty("BRIDGE_SIGNER_ACK_WALLET_RPC") else {
+        return Ok(format!("ready: no wallet here, submit it with `bridge_slash {slash_hex}` from any funded wallet"));
+    };
+    let wallet = match nonempty("BRIDGE_SIGNER_ACK_WALLET_LOGIN_FILE")
+        .and_then(|f| beldex_bridge_signer::rpc_login::read_login_file(std::path::Path::new(f.trim())).ok())
+    {
+        Some(login) => HttpJsonRpc::new(url).with_basic_auth(&login),
+        None => HttpJsonRpc::new(url),
+    };
+    wallet
+        .call("bridge_slash", serde_json::json!({ "slash_hex": slash_hex }))
+        .map(|v| format!("submitted: tx {}", v.get("tx_hash").and_then(serde_json::Value::as_str).unwrap_or("?")))
+        .map_err(|e| format!("the wallet did not submit it ({e:?})"))
+}
+
+#[cfg(all(feature = "live-dkg", not(feature = "evm-watcher")))]
+fn pay_for_slash(reply: &str) -> Result<String, String> {
+    Ok(format!("handed to the daemon; submit its slash_hex with `bridge_slash` from a funded wallet (reply: {reply})"))
+}
+
+/// The members of `committee` the chain does not count as accusers now (`accuse::cannot_accuse`):
+/// a key-generation report carrying the signature of one is refused whole. Empty if unknown.
+#[cfg(all(feature = "live-dkg", feature = "evm-watcher"))]
+fn members_that_cannot_accuse(cfg: &Config, committee: &beldex_bridge_signer::committee::CommitteeView) -> Vec<u16> {
+    use beldex_bridge_signer::evm_watcher::{HttpJsonRpc, JsonRpcClient};
+    let daemon = HttpJsonRpc::new(format!("{}/json_rpc", cfg.beldexd_rpc_url.trim_end_matches('/')));
+    match daemon.call("bridge_get_seats", serde_json::json!({})) {
+        Ok(v) => beldex_bridge_signer::accuse::cannot_accuse(&v, committee).unwrap_or_default(),
+        Err(e) => {
+            eprintln!("  bridge_get_seats failed ({e:?}); every member is taken as able to accuse");
+            Vec::new()
+        }
+    }
+}
+
+#[cfg(all(feature = "live-dkg", not(feature = "evm-watcher")))]
+fn members_that_cannot_accuse(_: &Config, _: &beldex_bridge_signer::committee::CommitteeView) -> Vec<u16> {
+    Vec::new()
+}
+
 #[cfg(feature = "live-dkg")]
 fn run_dkg_with(cfg: &Config, run: &DkgRun) -> Result<(), String> {
-    use beldex_bridge_signer::dkg_driver::live::{run_live_capture, MeshIdentity, PeerTransportAddr};
+    use beldex_bridge_signer::dkg_driver::live::{run_live_capture_with_accusations, MeshIdentity, PeerTransportAddr};
     use beldex_bridge_signer::ffi;
     use beldex_bridge_signer::omq_client::OmqCommitteeClient;
     use std::time::Duration;
     enforce_network_policy(cfg, &test_network_settings())?;
+    // Key-generation meshes speak the wire `serve` does (BRIDGE_SIGNER_WIRE_V2), their frames
+    // signed for no key yet (guide 3.3): a split round-1 package is then proof (R4).
+    beldex_bridge_signer::wire_auth::set_process_wire_from_env()?;
+    // A bad key-generation package (R3) is accused on the key-generation mesh itself, before
+    // it closes: read the policy before the ceremony, so a bad setting stops nothing midway.
+    let slash_policy = beldex_bridge_signer::slash_policy::SlashPolicy::from_env()?;
 
     let env = |k: &str| std::env::var(k).map_err(|_| format!("missing env {k}"));
     let h32 = |s: &str, k: &str| config::parse_hex32(s).ok_or(format!("{k} must be 32-byte hex"));
@@ -354,6 +503,13 @@ fn run_dkg_with(cfg: &Config, run: &DkgRun) -> Result<(), String> {
         Ok(())
     };
 
+    // In-run accusations (guide R3, R5a): only if the policy builds reports, the wire is v2 and
+    // the network's genesis is known (accusations are signed for it).
+    let accusation_genesis = match beldex_bridge_signer::wire_auth::process_wire() {
+        (mode, Some(g)) if mode.sends_v2() && slash_policy.builds_reports() => Some(g),
+        _ => None,
+    };
+
     // --- Pgw (ed25519 / FROST) ------------------------------------------------
     let mut pgw_vk = None;
     if run_pgw {
@@ -413,10 +569,49 @@ fn run_dkg_with(cfg: &Config, run: &DkgRun) -> Result<(), String> {
 
         let mut rng = rand::rngs::OsRng;
         println!("running Pgw FROST DKG over the mesh (key generation {key_generation})…");
-        let (group_vk, kp_blob, pk_blob) = run_live_capture(
-            &committee, self_index, key_generation, &identity, &peers, use_curve, &mut rng, timeout,
+        let mut collector = accusation_genesis.map(|g| {
+            let sk = ed25519_secret;
+            let mut c = beldex_bridge_signer::accuse::Collector::new(
+                self_index,
+                g,
+                Box::new(move |m| ffi::ed25519_sign_detached(&sk, m).ok()),
+            );
+            c.set_barred(&members_that_cannot_accuse(cfg, &committee));
+            c
+        });
+        let book = beldex_bridge_signer::wire_auth::AuthKeyBook::from_members(
+            beldex_bridge_signer::wire_auth::LibsodiumEd25519,
+            committee.auth_members(),
         )
-        .map_err(|e| format!("Pgw dkg failed: {e:?}"))?;
+        .with_wire(beldex_bridge_signer::dkg_driver::live::key_generation_wire().map_err(|e| format!("{e:?}"))?);
+        let check = |r: &beldex_bridge_signer::slash::SlashReport| {
+            let authenticate = |b: &[u8]| book.verify_forwarded(b).ok().map(|(m, _)| m);
+            beldex_bridge_signer::dkg_driver::check_bad_package_accusation(&committee, r, &authenticate)
+        };
+        let accusations = collector
+            .as_mut()
+            .map(|c| beldex_bridge_signer::dkg_driver::DkgAccusations::new(c, &check));
+        let (result, reports) = run_live_capture_with_accusations(
+            &committee, self_index, key_generation, &identity, &peers, use_curve, &mut rng, timeout, accusations,
+        );
+        for r in &reports {
+            submit_dkg_accusation(&client, &slash_policy, &run.evidence_dir, "dkg", "sent a bad key-generation package", r);
+        }
+        let (group_vk, kp_blob, pk_blob) = result
+        .map_err(|e| match e {
+            beldex_bridge_signer::dkg_driver::DriverError::BadKeyPackage { culprit, proof } => format!(
+                "Pgw dkg failed: member {culprit} sent a bad key-generation package (check 2){}",
+                if proof.is_some() { "" } else { "; no signed proof of it (wire v1)" }
+            ),
+            // Printed, saved and, when the policy allows it, submitted (R4; guide 13 limit 3).
+            beldex_bridge_signer::dkg_driver::DriverError::Equivocated(c) => {
+                println!("EQUIVOCATION PROOF (Pgw key generation): {}", c.to_json());
+                submit_dkg_equivocation(&client, &slash_policy, &run.evidence_dir, &committee, &c);
+                let what = if c.check == beldex_bridge_signer::detect::CHECK_CONFLICTING_ECHOES { "echoes" } else { "round-1 packages" };
+                format!("Pgw dkg failed: member {} sent two different signed {what} (check {})", c.accused, c.check)
+            }
+            e => format!("Pgw dkg failed: {e:?}"),
+        })?;
         println!("Pgw DKG complete — group ed25519 key (gateway owner_key): {}", hex(&group_vk));
         // Persist the share material so a later `sign` invocation can load it. This
         // is a dev file store; production custody (Vault/enclave) is D.1.
@@ -448,14 +643,55 @@ fn run_dkg_with(cfg: &Config, run: &DkgRun) -> Result<(), String> {
 
             // One mesh for both Pevm phases (keygen then aux) — avoids a port
             // rebind race between them and reuses the established links.
-            let mut transport = assemble_mesh(&committee, self_index, &identity, &peers, use_curve)
+            let mut transport = assemble_mesh(&committee, self_index, &identity, &peers, use_curve, beldex_bridge_signer::dkg_driver::live::key_generation_wire().map_err(|e| format!("{e:?}"))?)
                 .map_err(|e| format!("Pevm mesh assembly failed: {e:?}"))?;
 
+            // A run aborted by members cggmp21 names (R5a): save each proof, and accuse the
+            // lowest proven member on this mesh while it is still up.
+            let pevm_failed = |phase: &str, e: beldex_bridge_signer::dkg_driver::DriverError, transport: &mut _| -> String {
+                let beldex_bridge_signer::dkg_driver::DriverError::PevmBlame { what, named, proofs } = &e else {
+                    return format!("Pevm {phase} failed: {e:?}");
+                };
+                println!("Pevm {phase}: aborted by members {named:?} ({what}); {} of them proven", proofs.len());
+                if slash_policy.detects() {
+                    for p in proofs {
+                        match p.save(&run.evidence_dir, committee.epoch) {
+                            Ok(path) => println!("  proof against member {} (check {}): {}", p.accused, p.check, path.display()),
+                            Err(err) => eprintln!("  proof against member {} not saved: {err}", p.accused),
+                        }
+                    }
+                }
+                if let Some(g) = accusation_genesis.filter(|_| !proofs.is_empty()) {
+                    let sk = ed25519_secret;
+                    let mut collector = beldex_bridge_signer::accuse::Collector::new(
+                        self_index,
+                        g,
+                        Box::new(move |m| ffi::ed25519_sign_detached(&sk, m).ok()),
+                    );
+                    collector.set_barred(&members_that_cannot_accuse(cfg, &committee));
+                    let reports = beldex_bridge_signer::pevm_blame::accuse_on_mesh(
+                        transport,
+                        &committee,
+                        self_index,
+                        &mut collector,
+                        proofs,
+                        beldex_bridge_signer::pevm_blame::ACCUSE_WINDOW,
+                        beldex_bridge_signer::dkg_driver::ACCUSATION_RESEND,
+                    );
+                    for r in &reports {
+                        submit_dkg_accusation(&client, &slash_policy, &run.evidence_dir, "pevm-dkg", "broadcast an invalid Pevm key-generation proof", r);
+                    }
+                }
+                format!("Pevm {phase} failed: members {named:?} aborted it ({what})")
+            };
+
             println!("running Pevm cggmp21 keygen over the mesh (key generation {key_generation})…");
-            let (x33, incomplete_blob) = run_cggmp21_keygen_over_transport(
+            let (x33, incomplete_blob) = match run_cggmp21_keygen_over_transport(
                 &committee, self_index, key_generation, &mut transport, timeout,
-            )
-            .map_err(|e| format!("Pevm keygen failed: {e:?}"))?;
+            ) {
+                Ok(v) => v,
+                Err(e) => return Err(pevm_failed("keygen", e, &mut transport)),
+            };
 
             // Derive the EVM signer address the wBDX contract checks (ecrecover):
             // decompress the group key, keccak256 the uncompressed point, take the
@@ -480,10 +716,12 @@ fn run_dkg_with(cfg: &Config, run: &DkgRun) -> Result<(), String> {
             // Aux-info over the same mesh, then combine into the complete share the
             // signing driver needs. This is the slow safe-prime phase.
             println!("running Pevm aux-info generation over the mesh…");
-            let aux_blob = run_cggmp21_aux_over_transport(
+            let aux_blob = match run_cggmp21_aux_over_transport(
                 &committee, self_index, key_generation, &mut transport, timeout,
-            )
-            .map_err(|e| format!("Pevm aux-info failed: {e:?}"))?;
+            ) {
+                Ok(v) => v,
+                Err(e) => return Err(pevm_failed("aux-info", e, &mut transport)),
+            };
             let complete_blob = complete_key_share_blob(&incomplete_blob, &aux_blob)
                 .map_err(|e| format!("Pevm share completion failed: {e:?}"))?;
             println!("Pevm complete share ready (keygen + aux-info)");
@@ -894,6 +1132,7 @@ fn run_dkg_auto(cfg: &Config) -> Result<(), String> {
             share_dir: Some(work.to_string_lossy().into_owned()),
             port_base,
             timeout,
+            evidence_dir: beldex_bridge_signer::detect::keygen_evidence_dir(&work),
             epoch: Some(epoch),
             standby_round: None,
         };
@@ -1320,7 +1559,12 @@ fn sign_activation(cfg: &Config, next: &std::path::Path, port_base: u16, attempt
     let signer = eth_address(
         &k256::ecdsa::VerifyingKey::from_sec1_bytes(&cert.pevm).map_err(|e| format!("Pevm group key: {e}"))?,
     );
-    let live = match build_live_signers_for(cfg, &dir, port_base) {
+    // The incoming tree's own slashing-protection record (`dkg` marked it when it wrote the
+    // shares); a tree without one is not signed with.
+    let record = beldex_bridge_signer::protection::DiskRecord::open(&beldex_bridge_signer::protection::record_dir(next), false)
+        .map_err(|e| e.0)?;
+    let protection = beldex_bridge_signer::protection::Guard::new(Box::new(record));
+    let live = match build_live_signers_for(cfg, &dir, port_base, protection) {
         Ok(l) => l,
         Err(e) if e.contains("not in the signer set") => return Ok("not in the activation's signer set".into()),
         Err(e) => return Err(e),
@@ -1569,7 +1813,16 @@ fn persist_pgw_material(
     write_secret_file(&path("keypackage"), kp)?;
     write_public_file(&path("pubkeypackage"), pk)?;
     write_public_file(&path("groupvk"), vk)?;
-    Ok(())
+    mark_record(dir)
+}
+
+/// A share tree `dkg` generates starts with its slashing-protection record (guide 7.1, 7.12):
+/// `serve` refuses a tree with neither the marker nor any entry, as shares restored without
+/// the record of what they signed.
+#[cfg(any(feature = "live-dkg", feature = "live-pevm-dkg"))]
+fn mark_record(dir: &str) -> Result<(), String> {
+    let record = beldex_bridge_signer::protection::record_dir(std::path::Path::new(dir));
+    beldex_bridge_signer::protection::mark(&record).map_err(|e| e.0)
 }
 
 /// Write this node's complete `Pevm` share to `<dir>/pevm-<index>.{keyshare,
@@ -1584,7 +1837,7 @@ fn persist_pevm_material(
     create_secret_dir(dir)?;
     write_secret_file(&format!("{dir}/pevm-{self_index}.keyshare"), keyshare)?;
     write_public_file(&format!("{dir}/pevm-{self_index}.groupkey"), x33)?;
-    Ok(())
+    mark_record(dir)
 }
 
 /// `sign` subcommand: load this node's persisted share material and run the signing
@@ -1603,6 +1856,21 @@ fn run_sign(cfg: &Config) -> Result<(), String> {
     let dir = std::env::var("BRIDGE_SIGNER_SHARE_DIR")
         .map_err(|_| "set BRIDGE_SIGNER_SHARE_DIR (where `dkg` wrote the shares)".to_string())?;
     let (committee, self_index) = load_key_committee(cfg, &dir)?;
+    // One process per share tree (guide 7.2): a manual round beside a running `serve` would
+    // sign with its own nonces.
+    let _share_lock = beldex_bridge_signer::protection::ShareLock::acquire(std::path::Path::new(&dir))?;
+    // A manual round speaks the wire `serve` does (BRIDGE_SIGNER_WIRE_V2), and records what it
+    // sends in the tree's slashing-protection record only when that wire sends v2 (guide 7.12):
+    // signing one digest twice then needs a new BRIDGE_SIGNER_SIGN_ATTEMPT.
+    let wire_mode = beldex_bridge_signer::wire_auth::set_process_wire_from_env()?;
+    let protection: Box<dyn beldex_bridge_signer::protection::Protection> = if wire_mode.sends_v2() {
+        let first_start = std::env::var("BRIDGE_SIGNER_FIRST_START").is_ok_and(|v| v.trim() == "1");
+        let record_dir = beldex_bridge_signer::protection::record_dir(std::path::Path::new(&dir));
+        Box::new(beldex_bridge_signer::protection::DiskRecord::open(&record_dir, first_start).map_err(|e| e.0)?)
+    } else {
+        Box::new(beldex_bridge_signer::protection::MemoryRecord::new())
+    };
+    let wire = share_wire(&dir, self_index)?;
 
     // 2) Leg + signer set (default: the first `threshold` committee members).
     let leg = std::env::var("BRIDGE_SIGNER_SIGN_LEG").unwrap_or_else(|_| "pgw".into());
@@ -1677,13 +1945,42 @@ fn run_sign(cfg: &Config) -> Result<(), String> {
     match leg.as_str() {
         "pgw" => {
             let (identity, peers) = build_mesh(port_base);
-            sign_pgw(&committee, self_index, &signers, &dir, &identity, &peers, use_curve, timeout)
+            sign_pgw(&committee, self_index, &signers, &dir, &*protection, wire, &identity, &peers, use_curve, timeout)
         }
         "pevm" => {
             let (identity, peers) = build_mesh(port_base + pevm_offset);
-            sign_pevm(&committee, self_index, &signers, &dir, &identity, &peers, use_curve, timeout)
+            sign_pevm(&committee, self_index, &signers, &dir, &*protection, wire, &identity, &peers, use_curve, timeout)
         }
         other => Err(format!("BRIDGE_SIGNER_SIGN_LEG must be pgw|pevm (got '{other}')")),
+    }
+}
+
+/// The wire context of a signing mesh for the key in `dir`: the process's mode, and the key
+/// ids of its two group keys (the Pevm one from the public group-key file beside the share).
+#[cfg(feature = "live-dkg")]
+fn share_wire(dir: &str, self_index: u16) -> Result<beldex_bridge_signer::wire_auth::WireCtx, String> {
+    use beldex_bridge_signer::transport::Leg;
+    use beldex_bridge_signer::wire_auth::{key_id, WireCtx};
+    let (_, pubkey_package) = load_pgw_material(dir, self_index)?;
+    let pgw: [u8; 32] = pubkey_package
+        .verifying_key()
+        .serialize()
+        .ok()
+        .and_then(|v| v.try_into().ok())
+        .ok_or("cannot serialize the Pgw group key")?;
+    let x33 = read_public_file(&format!("{dir}/pevm-{self_index}.groupkey"))?;
+    let vk = k256::ecdsa::VerifyingKey::from_sec1_bytes(&x33).map_err(|e| format!("bad Pevm group key: {e}"))?;
+    let pevm = beldex_bridge_signer::aggregate_signature::eth_address(&vk);
+    WireCtx::for_keys(key_id(Leg::Pevm, &pevm), key_id(Leg::Pgw, &pgw))
+}
+
+/// The attempt a manual `sign` round runs as: `BRIDGE_SIGNER_SIGN_ATTEMPT`, default 0, the same
+/// on every participant (guide 7.12). Signing one digest twice needs a new attempt number.
+#[cfg(any(feature = "live-dkg", feature = "live-pevm-dkg"))]
+fn sign_attempt() -> Result<u32, String> {
+    match std::env::var("BRIDGE_SIGNER_SIGN_ATTEMPT") {
+        Ok(v) if !v.trim().is_empty() => v.trim().parse().map_err(|_| format!("BRIDGE_SIGNER_SIGN_ATTEMPT: {v:?} is not a number")),
+        _ => Ok(0),
     }
 }
 
@@ -1696,6 +1993,8 @@ fn sign_pgw(
     self_index: u16,
     signers: &[u16],
     dir: &str,
+    protection: &dyn beldex_bridge_signer::protection::Protection,
+    wire: beldex_bridge_signer::wire_auth::WireCtx,
     identity: &beldex_bridge_signer::dkg_driver::live::MeshIdentity,
     peers: &[beldex_bridge_signer::dkg_driver::live::PeerTransportAddr],
     use_curve: bool,
@@ -1722,8 +2021,8 @@ fn sign_pgw(
     let mut rng = rand::rngs::OsRng;
     println!("running Pgw FROST signing over the mesh…");
     let sig = run_live_sign(
-        committee, self_index, signers, key_package, pubkey_package, message, 0, identity, peers,
-        use_curve, &mut rng, timeout,
+        committee, self_index, signers, key_package, pubkey_package, message, sign_attempt()?, protection, wire,
+        identity, peers, use_curve, &mut rng, timeout,
     )
     .map_err(|e| format!("Pgw sign failed: {e:?}"))?;
 
@@ -1747,6 +2046,8 @@ fn sign_pevm(
     self_index: u16,
     signers: &[u16],
     dir: &str,
+    protection: &dyn beldex_bridge_signer::protection::Protection,
+    wire: beldex_bridge_signer::wire_auth::WireCtx,
     identity: &beldex_bridge_signer::dkg_driver::live::MeshIdentity,
     peers: &[beldex_bridge_signer::dkg_driver::live::PeerTransportAddr],
     use_curve: bool,
@@ -1770,7 +2071,7 @@ fn sign_pevm(
 
     println!("running Pevm cggmp21 signing over the mesh…");
     let (rs, x33) = run_live_pevm_sign(
-        committee, self_index, signers, &key_share, &preimage, /*attempt=*/ 0, identity, peers,
+        committee, self_index, signers, &key_share, &preimage, sign_attempt()?, protection, wire, identity, peers,
         use_curve, timeout,
     )
     .map_err(|e| format!("Pevm sign failed: {e:?}"))?;
@@ -1828,6 +2129,8 @@ fn sign_pevm(
     _self_index: u16,
     _signers: &[u16],
     _dir: &str,
+    _protection: &dyn beldex_bridge_signer::protection::Protection,
+    _wire: beldex_bridge_signer::wire_auth::WireCtx,
     _identity: &beldex_bridge_signer::dkg_driver::live::MeshIdentity,
     _peers: &[beldex_bridge_signer::dkg_driver::live::PeerTransportAddr],
     _use_curve: bool,
@@ -2890,10 +3193,47 @@ struct LiveSigners {
     pevm_offset: u16,
     use_curve: bool,
     timeout: std::time::Duration,
+    /// The slashing-protection record of this key's tree (guide 7.1): the drivers claim each
+    /// once-only message in it before sending.
+    protection: std::sync::Arc<beldex_bridge_signer::protection::Guard>,
+    /// What the signing meshes' frames bind to: the network and this key's ids (guide 3.3).
+    wire: beldex_bridge_signer::wire_auth::WireCtx,
+    /// Equivocations the signing drivers proved, for the coordinator to act on.
+    conflicts: std::cell::RefCell<Vec<beldex_bridge_signer::detect::Conflict>>,
+    /// Bad signature shares a signing run named (R1): `(culprits, proofs)`.
+    bad_shares: std::cell::RefCell<Vec<(Vec<u16>, Vec<(u16, Vec<u8>)>)>>,
 }
 
 #[cfg(feature = "serve-live")]
 impl LiveSigners {
+    /// The equivocations proved since the last call (to `Coordinator::learn_from_driver`).
+    fn take_conflicts(&self) -> Vec<beldex_bridge_signer::detect::Conflict> {
+        std::mem::take(&mut *self.conflicts.borrow_mut())
+    }
+
+    /// The bad shares named since the last call (to `SlashService::bad_shares`).
+    fn take_bad_shares(&self) -> Vec<(Vec<u16>, Vec<(u16, Vec<u8>)>)> {
+        std::mem::take(&mut *self.bad_shares.borrow_mut())
+    }
+
+    /// A driver error, as the coordinator's `sign` reports it; a proof is kept for it first.
+    fn driver_failure(&self, leg: &str, e: beldex_bridge_signer::dkg_driver::DriverError) -> String {
+        use beldex_bridge_signer::dkg_driver::DriverError;
+        match e {
+            DriverError::Equivocated(c) => {
+                let why = format!("{leg} sign stopped: member {} signed two versions of one message (check {})", c.accused, c.check);
+                self.conflicts.borrow_mut().push(c);
+                why
+            }
+            DriverError::BadShares { culprits, proofs } => {
+                let why = format!("{leg} sign failed: signature shares of {culprits:?} fail their check");
+                self.bad_shares.borrow_mut().push((culprits, proofs));
+                why
+            }
+            other => format!("{leg} sign failed: {other:?}"),
+        }
+    }
+
     fn build_mesh(
         &self,
         base: u16,
@@ -2903,7 +3243,7 @@ impl LiveSigners {
     ) {
         use beldex_bridge_signer::dkg_driver::live::{MeshIdentity, PeerTransportAddr};
         let identity = MeshIdentity {
-            listen_endpoint: format!("tcp://0.0.0.0:{}", base + self.self_index),
+            listen_endpoint: format!("tcp://0.0.0.0:{}", mesh_listen_port(base + self.self_index)),
             curve_secret: self.curve_secret,
             curve_public: self.curve_public,
             ed25519_secret: self.ed25519_secret,
@@ -2937,13 +3277,15 @@ impl LiveSigners {
             self.pgw_pubkey_package.clone(),
             *message,
             attempt,
+            &*self.protection,
+            self.wire,
             &identity,
             &peers,
             self.use_curve,
             &mut rng,
             self.timeout,
         )
-        .map_err(|e| format!("Pgw sign failed: {e:?}"))?;
+        .map_err(|e| self.driver_failure("Pgw", e))?;
         if !ffi::ed25519_verify_consensus(&sig, message, &self.pgw_group_vk) {
             return Err("Pgw aggregate failed libsodium verification".into());
         }
@@ -2965,12 +3307,14 @@ impl LiveSigners {
             &self.pevm_key_share,
             preimage,
             attempt,
+            &*self.protection,
+            self.wire,
             &identity,
             &peers,
             self.use_curve,
             self.timeout,
         )
-        .map_err(|e| format!("Pevm sign failed: {e:?}"))?;
+        .map_err(|e| self.driver_failure("Pevm", e))?;
 
         let expected = VerifyingKey::from_sec1_bytes(&x33)
             .map(|vk| {
@@ -3062,20 +3406,28 @@ fn pevm_group_key_of(share: &[u8]) -> Result<Vec<u8>, String> {
 /// set, load both legs' key material (`dkg` output under `BRIDGE_SIGNER_SHARE_DIR`), and derive
 /// the mesh identity from the MN key. Mirrors the `sign` subcommand's setup.
 #[cfg(feature = "serve-live")]
-fn build_live_signers(cfg: &Config) -> Result<LiveSigners, String> {
+fn build_live_signers(
+    cfg: &Config,
+    protection: std::sync::Arc<beldex_bridge_signer::protection::Guard>,
+) -> Result<LiveSigners, String> {
     let dir = std::env::var("BRIDGE_SIGNER_SHARE_DIR")
         .map_err(|_| "set BRIDGE_SIGNER_SHARE_DIR (where `dkg` wrote the shares)".to_string())?;
     let port_base: u16 = std::env::var("BRIDGE_SIGNER_MESH_PORT_BASE")
         .ok()
         .and_then(|s| s.parse().ok())
         .ok_or("set BRIDGE_SIGNER_MESH_PORT_BASE (single-host devnet)")?;
-    build_live_signers_for(cfg, &dir, port_base)
+    build_live_signers_for(cfg, &dir, port_base, protection)
 }
 
 /// [`build_live_signers`] for the key in `dir`, on a mesh at `port_base` — so `dkg-auto` can
 /// sign with a key it has just made, apart from the one `serve` signs with.
 #[cfg(feature = "serve-live")]
-fn build_live_signers_for(cfg: &Config, dir: &str, port_base: u16) -> Result<LiveSigners, String> {
+fn build_live_signers_for(
+    cfg: &Config,
+    dir: &str,
+    port_base: u16,
+    protection: std::sync::Arc<beldex_bridge_signer::protection::Guard>,
+) -> Result<LiveSigners, String> {
     use beldex_bridge_signer::ffi;
     use std::time::Duration;
 
@@ -3172,6 +3524,10 @@ fn build_live_signers_for(cfg: &Config, dir: &str, port_base: u16) -> Result<Liv
         beldex_bridge_signer::aggregate_signature::eth_address(&vk)
     };
 
+    let wire = beldex_bridge_signer::wire_auth::WireCtx::for_keys(
+        beldex_bridge_signer::wire_auth::key_id(beldex_bridge_signer::transport::Leg::Pevm, &pevm_address),
+        beldex_bridge_signer::wire_auth::key_id(beldex_bridge_signer::transport::Leg::Pgw, &pgw_group_vk),
+    )?;
     Ok(LiveSigners {
         committee,
         self_index,
@@ -3188,6 +3544,10 @@ fn build_live_signers_for(cfg: &Config, dir: &str, port_base: u16) -> Result<Liv
         pevm_offset,
         use_curve,
         timeout,
+        protection,
+        wire,
+        conflicts: Default::default(),
+        bad_shares: Default::default(),
     })
 }
 
@@ -3975,7 +4335,10 @@ impl AutoStandbyDkg {
         let staging = std::path::PathBuf::from(format!("{}.dkg-{keygen}", share_dir.display()));
         let _ = std::fs::remove_dir_all(&staging);
         let result = match staging.to_str() {
-            Some(dir) => run_dkg_into(cfg, Some(dir), keygen, Some(round)),
+            Some(dir) => {
+                let evidence = beldex_bridge_signer::detect::keygen_evidence_dir(&staging);
+                run_dkg_into(cfg, Some(dir), evidence, keygen, Some(round))
+            }
             None => Err("the share directory's path is not UTF-8".into()),
         };
         match result {
@@ -4125,7 +4488,22 @@ where
     }
     let loaded_share_set = beldex_bridge_signer::share_watch::fingerprint(&share_dir);
 
-    let ls = Rc::new(build_live_signers(cfg)?);
+    // Slashing safeguards (guide 7.1, 7.2, 7.9). One process per share tree; a record of what
+    // this tree's key sent, written before it is sent (shares found without their record refuse
+    // to start: BRIDGE_SIGNER_FIRST_START=1 once, only for a tree that has never signed); the
+    // slashing policy and the wire mode, parsed now so a bad setting stops the start.
+    let _share_lock = beldex_bridge_signer::protection::ShareLock::acquire(&share_dir)?;
+    let first_start = std::env::var("BRIDGE_SIGNER_FIRST_START").is_ok_and(|v| v.trim() == "1");
+    let record_dir = beldex_bridge_signer::protection::record_dir(&share_dir);
+    let record = beldex_bridge_signer::protection::DiskRecord::open(&record_dir, first_start).map_err(|e| e.0)?;
+    let protection = beldex_bridge_signer::protection::Guard::new(Box::new(record));
+    let slash_policy = beldex_bridge_signer::slash_policy::SlashPolicy::from_env()?;
+    let wire_mode = beldex_bridge_signer::wire_auth::set_process_wire_from_env()?;
+    println!("  slashing: {}; wire {}; record {}", slash_policy.describe(), wire_mode.name(), record_dir.display());
+    #[cfg(feature = "fault-injection")]
+    let _ = beldex_bridge_signer::fault::process_plan(); // its banner, now rather than at the first split
+
+    let ls = Rc::new(build_live_signers(cfg, protection.clone())?);
     let committee = ls.committee.clone();
     status.set("state", "serving");
     status.set("key_epoch", ls.committee.epoch);
@@ -4157,7 +4535,7 @@ where
         .collect();
     let mesh_cfg = OmqMeshConfig {
         self_index,
-        listen_endpoint: format!("tcp://0.0.0.0:{}", base + self_index),
+        listen_endpoint: format!("tcp://0.0.0.0:{}", mesh_listen_port(base + self_index)),
         use_curve: ls.use_curve,
         self_curve_secret: ls.curve_secret,
         self_curve_public: ls.curve_public,
@@ -4183,6 +4561,13 @@ where
             _ => break,
         }
     }
+    // Wire v2 binds every message to the network and to this committee's keys (their key ids),
+    // so a member's two signed versions of one message are proof any node can check.
+    let wire = beldex_bridge_signer::wire_auth::WireCtx::for_keys(
+        beldex_bridge_signer::wire_auth::key_id(Leg::Pevm, &ls.pevm_address()?),
+        beldex_bridge_signer::wire_auth::key_id(Leg::Pgw, &ls.pgw_group_vk),
+    )?;
+    let auth = auth.with_wire(wire);
     let mut net = bound.map_err(|e| format!("coordinator mesh bind: {e:?}"))?.with_auth(auth);
 
     // --- Policies. One shared daemon RPC client for build / inspect / submit (the loop is
@@ -4877,6 +5262,67 @@ where
     const BLOCK_SECS: u64 = 30;
     let open_every_blocks = OpenGate::blocks_for(coord.committee.size(), coord.committee.threshold, coord.stage_timeout_ticks, poll_secs, BLOCK_SECS);
     coord.open_gate = Some(OpenGate::new(open_every_blocks));
+    // Record before send, the duplicate-instance watch and the startup quiet period (guide 7.1,
+    // 7.3, 7.4): for BRIDGE_SIGNER_STARTUP_QUIET_SECS (default 300) only heartbeats go out.
+    coord.protection = protection.clone();
+    let instance_id = {
+        use rand::RngCore as _;
+        let mut id = [0u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut id);
+        id
+    };
+    coord.instance = Some(beldex_bridge_signer::instance::InstanceWatch::new(instance_id));
+    let quiet_secs: u64 = std::env::var("BRIDGE_SIGNER_STARTUP_QUIET_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(300);
+    coord.quiet_until = Some(beldex_bridge_signer::release_outbox::now_secs() + quiet_secs);
+    let mut slashing = beldex_bridge_signer::slash_service::SlashService::new(
+        slash_policy,
+        beldex_bridge_signer::detect::evidence_dir(&share_dir),
+    );
+    // Accusations are signed for this network: without its genesis there is nothing to co-sign.
+    if bus_genesis != [0u8; 32] {
+        let sk = ls.ed25519_secret;
+        slashing.collector = Some(beldex_bridge_signer::accuse::Collector::new(
+            self_index,
+            bus_genesis,
+            Box::new(move |m| beldex_bridge_signer::ffi::ed25519_sign_detached(&sk, m).ok()),
+        ));
+    }
+    // This node's own check of another member's accusation (guide 7.10): only what it can
+    // verify itself, for this committee, is ever co-signed.
+    {
+        use beldex_bridge_signer::slash::{evidence_kind, FailingCheck, Scheme};
+        let book = beldex_bridge_signer::wire_auth::AuthKeyBook::from_members(
+            beldex_bridge_signer::wire_auth::LibsodiumEd25519,
+            coord.committee.auth_members(),
+        )
+        .with_wire(ls.wire);
+        let pgw_package = ls.pgw_pubkey_package.clone();
+        let (epoch, height, round_height) = (coord.committee.epoch, coord.committee.height, coord.committee.round_height);
+        slashing.bundle_check = Box::new(move |r| {
+            let Some(ev) = r.evidence.as_ref().filter(|e| e.kind == evidence_kind::BUNDLE) else { return false };
+            if r.epoch != epoch || r.height != height || r.round_height != round_height {
+                return false;
+            }
+            let authenticate = |b: &[u8]| book.verify_forwarded(b).ok().map(|(m, _)| m);
+            match (r.scheme, r.failing_check) {
+                (Scheme::Pgw, FailingCheck::InvalidSignatureShare) => beldex_bridge_signer::frost_sign_driver::verify_bad_share(
+                    &ev.bytes,
+                    r.accused_index,
+                    epoch,
+                    &pgw_package,
+                    &authenticate,
+                ),
+                _ => false,
+            }
+        });
+    }
+    let reloaded = slashing.reload(&mut coord, &mut net);
+    println!(
+        "  quiet for {quiet_secs}s after start (heartbeats only); {reloaded} saved proof(s) of this committee learnt again"
+    );
 
     println!("serve: LIVE COORDINATED mode — per-duty sessions over the authenticated mesh");
     println!("  committee epoch {} size {} threshold {}; self_index {self_index}", coord.committee.epoch, coord.committee.size(), coord.committee.threshold);
@@ -6171,6 +6617,58 @@ where
             gate.observe(height);
         }
         let rep = coord.step(orch, &mut net);
+        // What the signing drivers proved on their own meshes (R2, R7) is learnt like any proof.
+        for c in ls.take_conflicts() {
+            coord.learn_from_driver(c, &mut net);
+        }
+        for (culprits, proofs) in ls.take_bad_shares() {
+            slashing.bad_shares(&mut coord, &mut net, &culprits, proofs);
+        }
+        // Slashing (guide 7.11): proof the step collected is kept, reported and submitted as the
+        // policy says; exclusion already happened, in every mode.
+        {
+            let now = beldex_bridge_signer::release_outbox::now_secs();
+            slashing.drain(&mut coord, now);
+            slashing.accusations(&mut coord, &mut net, now);
+            if ticks % ack_sweep_ticks == 0 {
+                use beldex_bridge_signer::evm_watcher::JsonRpcClient as _;
+                // A seat (or a departed node's held bond) forfeited on chain takes no part again;
+                // if it is this node's, it stops.
+                match key_probe_gw.call("bridge_get_seats", serde_json::json!({})) {
+                    Ok(v) => {
+                        let gone = beldex_bridge_signer::accuse::forfeited_seats(&v, &coord.committee);
+                        coord.exclude_slashed(&gone);
+                        if let (Some(c), Some(barred)) = (
+                            slashing.collector.as_mut(),
+                            beldex_bridge_signer::accuse::cannot_accuse(&v, &coord.committee),
+                        ) {
+                            c.set_barred(&barred);
+                        }
+                    }
+                    Err(e) => eprintln!("  bridge_get_seats failed ({e:?}); forfeited seats not re-read"),
+                }
+                slashing.rebroadcast(coord.committee.epoch, coord.self_index, &mut net);
+                slashing.submit_due(now, &mut |r| {
+                    let reply = committee_probe.submit_slash_report(&r.to_submission_json())?;
+                    let slash_hex = beldex_bridge_signer::accuse::slash_hex_from_reply(&reply)
+                        .ok_or_else(|| format!("no slash_hex in the daemon's reply {reply}"))?;
+                    match &ack_wallet {
+                        Some(w) => w
+                            .call("bridge_slash", serde_json::json!({ "slash_hex": slash_hex }))
+                            .map(|v| {
+                                format!(
+                                    "submitted: tx {}",
+                                    v.get("tx_hash").and_then(serde_json::Value::as_str).unwrap_or("?")
+                                )
+                            })
+                            .map_err(|e| format!("the wallet did not submit it ({e:?})")),
+                        None => Ok(format!(
+                            "ready: no wallet here, submit it with `bridge_slash {slash_hex}` from any funded wallet"
+                        )),
+                    }
+                });
+            }
+        }
         if rep != Default::default() {
             let (pending, in_flight, done) = orch.counts();
             println!(

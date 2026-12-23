@@ -16,9 +16,18 @@
 //!   [9..41]  payload_hash [32]                          — session identity
 //!   [41..45] attempt      u32                           — retry generation
 //!   [45..47] from         u16                           — sender committee index
-//!   [47]     type         (0 Propose,1 Ack,2 Nack,3 Round,4 Signature,5 DistAck)
+//!   [47]     type         (0 Propose,1 Ack,2 Nack,3 Round,4 Signature,5 DistAck,
+//!                          6 RotationAckSig,7 Ready, and wire v2's 8 AckFor,
+//!                          9 SlashAccuseSig,10 Probe,11 ProbeAnswer,12 Forward)
 //!   [48..]   body         (type-dependent)
 //! ```
+//!
+//! **One encoding per message.** [`WireMsg::decode`] refuses an unknown leg or type, an
+//! out-of-range Nack reason or ProbeAnswer flag, a short body, and any byte after the body
+//! ([`WireError::NotCanonical`]). Without the last rule a sender could append bytes honest
+//! signers ignore but consensus refuses, and so make its own signed messages useless as
+//! slashing evidence. Consensus (`gateway_utils.cpp` `parse_bridge_wire_msg`) applies the same
+//! rules; both are pinned to the shared vectors in [`crate::wire_auth`].
 
 use crate::session::{NackReason, Session, SessionError};
 use crate::transport::Leg;
@@ -54,6 +63,38 @@ pub enum SessionMsg {
     /// round at a time and is blocked while it waits in it, so it starts one only once
     /// every signer of that round has said so.
     Ready,
+    /// Member → all (wire v2): I accept the proposal whose body hashes to this
+    /// (SHA-256 of the `Propose` body). Unlike a bare [`SessionMsg::Ack`] it names what it
+    /// approved, so two approvals of different proposals in one attempt are provable
+    /// (slash reason R9). Sent only when the wire mode sends v2.
+    AckFor([u8; 32]),
+    /// Member → all (wire v2): a slashing accusation and its signature, for the
+    /// accusation collector (`accuse.rs`). Not a session message.
+    SlashAccuseSig(Vec<u8>),
+    /// Member → all (wire v2): an instance heartbeat carrying this process's random id
+    /// (`instance.rs`). Not a session message.
+    Probe([u8; 16]),
+    /// Member → one (wire v2): whether the probed id was seen. Not a session message.
+    ProbeAnswer { nonce: [u8; 16], seen: bool },
+    /// Member → all (wire v2): another member's signed frame, `canonical ‖ sig(64)`, passed
+    /// on so members that did not receive it can compare it with what they did. Only the
+    /// inner frame's own signature counts; it is never dispatched as a session message.
+    Forward(Vec<u8>),
+}
+
+impl SessionMsg {
+    /// Whether this is one of the types only wire v2 defines (8–12). A v1-only peer refuses
+    /// them as unknown, so they are sent only in modes that send v2.
+    pub fn is_v2_only(&self) -> bool {
+        matches!(
+            self,
+            SessionMsg::AckFor(_)
+                | SessionMsg::SlashAccuseSig(_)
+                | SessionMsg::Probe(_)
+                | SessionMsg::ProbeAnswer { .. }
+                | SessionMsg::Forward(_)
+        )
+    }
 }
 
 /// A full, routable session message.
@@ -74,6 +115,8 @@ pub enum WireError {
     Truncated,
     /// Unknown leg / message-type / nack-reason byte.
     BadTag,
+    /// Decoded, but bytes follow the body: not the message's one encoding.
+    NotCanonical,
 }
 
 const HEADER_LEN: usize = 48;
@@ -86,6 +129,14 @@ const T_SIGNATURE: u8 = 4;
 const T_DIST_ACK: u8 = 5;
 const T_ROTATION_ACK_SIG: u8 = 6;
 const T_READY: u8 = 7;
+const T_ACK_FOR: u8 = 8;
+const T_SLASH_ACCUSE_SIG: u8 = 9;
+const T_PROBE: u8 = 10;
+const T_PROBE_ANSWER: u8 = 11;
+const T_FORWARD: u8 = 12;
+
+/// The length of a [`WireMsg`]'s fixed header: the canonical bytes up to the type byte.
+pub const WIRE_HEADER_LEN: usize = HEADER_LEN;
 
 fn leg_to_u8(l: Leg) -> u8 {
     match l {
@@ -134,12 +185,44 @@ impl WireMsg {
                 push_bytes(&mut out, b);
             }
             SessionMsg::Ready => out.push(T_READY),
+            SessionMsg::AckFor(h) => {
+                out.push(T_ACK_FOR);
+                out.extend_from_slice(h);
+            }
+            SessionMsg::SlashAccuseSig(b) => {
+                out.push(T_SLASH_ACCUSE_SIG);
+                push_bytes(&mut out, b);
+            }
+            SessionMsg::Probe(n) => {
+                out.push(T_PROBE);
+                out.extend_from_slice(n);
+            }
+            SessionMsg::ProbeAnswer { nonce, seen } => {
+                out.push(T_PROBE_ANSWER);
+                out.extend_from_slice(nonce);
+                out.push(u8::from(*seen));
+            }
+            SessionMsg::Forward(b) => {
+                out.push(T_FORWARD);
+                push_bytes(&mut out, b);
+            }
         }
         out
     }
 
-    /// Parse from bytes.
+    /// Parse from bytes: the message's one canonical encoding only (see the module doc).
     pub fn decode(buf: &[u8]) -> Result<WireMsg, WireError> {
+        let msg = Self::decode_prefix(buf)?;
+        // Re-encode and compare: any byte after the body (or any other second encoding)
+        // makes the bytes differ from the message's one encoding.
+        if msg.encode() != buf {
+            return Err(WireError::NotCanonical);
+        }
+        Ok(msg)
+    }
+
+    /// Decode the message at the start of `buf`, ignoring anything after its body.
+    fn decode_prefix(buf: &[u8]) -> Result<WireMsg, WireError> {
         if buf.len() < HEADER_LEN {
             return Err(WireError::Truncated);
         }
@@ -164,6 +247,20 @@ impl WireMsg {
             T_DIST_ACK => SessionMsg::DistributeAck,
             T_ROTATION_ACK_SIG => SessionMsg::RotationAckSig(take_bytes(rest)?),
             T_READY => SessionMsg::Ready,
+            T_ACK_FOR => SessionMsg::AckFor(take_array::<32>(rest)?),
+            T_SLASH_ACCUSE_SIG => SessionMsg::SlashAccuseSig(take_bytes(rest)?),
+            T_PROBE => SessionMsg::Probe(take_array::<16>(rest)?),
+            T_PROBE_ANSWER => {
+                let nonce = take_array::<16>(rest)?;
+                let seen = match rest.get(16) {
+                    None => return Err(WireError::Truncated),
+                    Some(0) => false,
+                    Some(1) => true,
+                    Some(_) => return Err(WireError::BadTag),
+                };
+                SessionMsg::ProbeAnswer { nonce, seen }
+            }
+            T_FORWARD => SessionMsg::Forward(take_bytes(rest)?),
             _ => return Err(WireError::BadTag),
         };
         Ok(WireMsg { leg, epoch, payload_hash, attempt, from, body })
@@ -173,6 +270,11 @@ impl WireMsg {
 fn push_bytes(out: &mut Vec<u8>, b: &[u8]) {
     out.extend_from_slice(&(b.len() as u32).to_le_bytes());
     out.extend_from_slice(b);
+}
+
+fn take_array<const N: usize>(rest: &[u8]) -> Result<[u8; N], WireError> {
+    let b = rest.get(..N).ok_or(WireError::Truncated)?;
+    Ok(b.try_into().expect("length checked"))
 }
 
 fn take_bytes(rest: &[u8]) -> Result<Vec<u8>, WireError> {
@@ -239,6 +341,16 @@ pub fn apply(session: &mut Session, wire: &WireMsg) -> Result<(), DispatchError>
         SessionMsg::RotationAckSig(_) => Ok(()),
         // The coordinator's, which keeps the latest from each member.
         SessionMsg::Ready => Ok(()),
+        // A named approval counts as an approval. The coordinator checks the name against
+        // the proposal it holds before it lets one through: one naming another proposal is
+        // never counted (it is evidence instead).
+        SessionMsg::AckFor(_) => session.on_ack(from),
+        // Not session messages: the coordinator's collectors and instance watch take them
+        // before dispatch, and a forwarded frame is never dispatched at all.
+        SessionMsg::SlashAccuseSig(_)
+        | SessionMsg::Probe(_)
+        | SessionMsg::ProbeAnswer { .. }
+        | SessionMsg::Forward(_) => Ok(()),
     };
 
     match r {
@@ -309,6 +421,21 @@ pub trait SessionTransport {
     fn send_to(&mut self, peer_index: u16, msg: &WireMsg) -> Result<(), MeshError>;
     /// Non-blocking receive of the next inbound message, if any is ready.
     fn poll(&mut self) -> Result<Option<WireMsg>, MeshError>;
+    /// [`Self::poll`], with the message's signed frame when it came as wire v2 (the only form
+    /// that is evidence). A transport that does not sign returns no frame.
+    fn poll_signed(&mut self) -> Result<Option<(WireMsg, Option<crate::wire_auth::SignedFrame>)>, MeshError> {
+        Ok(self.poll()?.map(|m| (m, None)))
+    }
+    /// Check a forwarded frame (`canonical ‖ sig`, the body of a `Forward`) strictly as wire
+    /// v2, under the key of the member its own header names. None if it does not verify, or
+    /// this transport cannot tell.
+    fn verify_forwarded(&self, _inner: &[u8]) -> Option<(WireMsg, crate::wire_auth::SignedFrame)> {
+        None
+    }
+    /// Whether this transport sends wire v2 (and so may send the v2-only messages).
+    fn sends_v2(&self) -> bool {
+        false
+    }
 }
 
 /// Report a failed send of a message that is sent again on a schedule anyway.
@@ -402,12 +529,21 @@ impl<T: SessionTransport + ?Sized> SessionTransport for Budgeted<'_, T> {
         self.inner.send_to(peer, msg)
     }
     fn poll(&mut self) -> Result<Option<WireMsg>, MeshError> {
+        Ok(self.poll_signed()?.map(|(m, _)| m))
+    }
+    fn verify_forwarded(&self, inner: &[u8]) -> Option<(WireMsg, crate::wire_auth::SignedFrame)> {
+        self.inner.verify_forwarded(inner)
+    }
+    fn sends_v2(&self) -> bool {
+        self.inner.sends_v2()
+    }
+    fn poll_signed(&mut self) -> Result<Option<(WireMsg, Option<crate::wire_auth::SignedFrame>)>, MeshError> {
         loop {
-            let Some(w) = self.inner.poll()? else { return Ok(None) };
+            let Some((w, frame)) = self.inner.poll_signed()? else { return Ok(None) };
             let n = self.counts.entry(w.from).or_insert(0);
             *n = n.saturating_add(1);
             if *n <= MAX_FRAMES_PER_PEER_PER_RUN {
-                return Ok(Some(w));
+                return Ok(Some((w, frame)));
             }
             if self.flooder.is_none() {
                 eprintln!(
@@ -554,6 +690,14 @@ mod tests {
             SessionMsg::Round(vec![1, 2, 3, 4, 5]),
             SessionMsg::Signature(vec![0xaa; 64]),
             SessionMsg::DistributeAck,
+            SessionMsg::RotationAckSig(vec![1; 66]),
+            SessionMsg::Ready,
+            SessionMsg::AckFor([0x5c; 32]),
+            SessionMsg::SlashAccuseSig(vec![7; 90]),
+            SessionMsg::Probe([3; 16]),
+            SessionMsg::ProbeAnswer { nonce: [4; 16], seen: true },
+            SessionMsg::ProbeAnswer { nonce: [4; 16], seen: false },
+            SessionMsg::Forward(vec![9; 120]),
         ];
         for (i, body) in cases.into_iter().enumerate() {
             let m = wire(i as u16, body, 3);
@@ -575,6 +719,39 @@ mod tests {
         r[48..52].copy_from_slice(&(9999u32).to_le_bytes());
         r.truncate(n); // keep the bogus length but not the bytes
         assert_eq!(WireMsg::decode(&r), Err(WireError::Truncated));
+    }
+
+    #[test]
+    fn decode_refuses_trailing_bytes_and_out_of_range_values() {
+        // Any byte after the body: every type, including the fixed-size and empty bodies.
+        for body in [
+            SessionMsg::Ack,
+            SessionMsg::Ready,
+            SessionMsg::Nack(NackReason::WrongEpoch),
+            SessionMsg::Propose(vec![1, 2]),
+            SessionMsg::AckFor([1; 32]),
+            SessionMsg::Probe([2; 16]),
+            SessionMsg::ProbeAnswer { nonce: [2; 16], seen: false },
+            SessionMsg::Forward(vec![5; 3]),
+        ] {
+            let mut b = wire(1, body, 0).encode();
+            b.push(0);
+            assert_eq!(WireMsg::decode(&b), Err(WireError::NotCanonical));
+        }
+        // A Nack reason or ProbeAnswer flag out of range.
+        let mut n = wire(1, SessionMsg::Nack(NackReason::WrongEpoch), 0).encode();
+        *n.last_mut().unwrap() = 3;
+        assert_eq!(WireMsg::decode(&n), Err(WireError::BadTag));
+        let mut p = wire(1, SessionMsg::ProbeAnswer { nonce: [0; 16], seen: true }, 0).encode();
+        *p.last_mut().unwrap() = 2;
+        assert_eq!(WireMsg::decode(&p), Err(WireError::BadTag));
+        // A short fixed-size body, and an unknown type.
+        let mut a = wire(1, SessionMsg::AckFor([1; 32]), 0).encode();
+        a.pop();
+        assert_eq!(WireMsg::decode(&a), Err(WireError::Truncated));
+        let mut t = wire(1, SessionMsg::Ack, 0).encode();
+        t[47] = 13;
+        assert_eq!(WireMsg::decode(&t), Err(WireError::BadTag));
     }
 
     fn committee(n: usize, t: usize) -> CommitteeView {

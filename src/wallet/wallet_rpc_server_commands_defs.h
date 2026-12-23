@@ -2192,6 +2192,31 @@ BELDEX_RPC_DOC_INTROSPECT
   };
 
   BELDEX_RPC_DOC_INTROSPECT
+  // Submit a bridge slash report (HF23). The hex blob is the one the daemon's
+  // `bridge.slash_report` OMQ intake returned after verifying the report exactly as consensus
+  // will. Its authority is the evidence inside it, not this wallet, which only pays the fee:
+  // any funded wallet may submit it. Bridge signers call this automatically when given a
+  // wallet RPC.
+  struct BRIDGE_SLASH : RESTRICTED
+  {
+    static constexpr auto names() { return NAMES("bridge_slash"); }
+
+    struct request
+    {
+      std::string slash_hex;        // Hex blob from the daemon's bridge.slash_report intake.
+      uint32_t    priority;         // (Optional) Transaction priority (flash not allowed).
+      bool        get_tx_key;       // (Optional) Return the transaction key after sending.
+      bool        do_not_relay;     // (Optional) If true, the newly created transaction will not be relayed. (Defaults to false)
+      bool        get_tx_hex;       // Return the transaction as hex string after sending (Defaults to false)
+      bool        get_tx_metadata;  // Return the metadata needed to relay the transaction. (Defaults to false)
+
+      KV_MAP_SERIALIZABLE
+    };
+
+    using response = REGISTER_MASTER_NODE::response;
+  };
+
+  BELDEX_RPC_DOC_INTROSPECT
   // Submit a gateway owner's cancel of a running standby takeover (HF23). The owner signs
   // `takeover_cancel_message` from the daemon's get_gateway_info; this wallet only pays the
   // fee to carry it, so any funded wallet may submit it. Bridge signers call this
@@ -3036,6 +3061,7 @@ This command is only required if the open wallet is one of the owners of a BNS r
     BRIDGE_REGISTER,
     BRIDGE_UNBOND,
     BRIDGE_ROTATION_ACK,
+    BRIDGE_SLASH,
     GATEWAY_TAKEOVER_CANCEL,
     GATEWAY_TAKEOVER_STEP,
     BRIDGE_KEY_ATTESTATION,

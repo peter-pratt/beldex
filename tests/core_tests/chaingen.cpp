@@ -40,6 +40,7 @@
 #include <fstream>
 
 #include "common/string_util.h"
+#include "common/hex.h"
 #include "common/varint.h"
 #include "common/median.h"
 #include "epee/console_handler.h"
@@ -170,6 +171,11 @@ beldex_chain_generator::beldex_chain_generator(std::vector<test_event_entry> &ev
 {
   bool init = bns_db_->init(nullptr, cryptonote::network_type::FAKECHAIN, bns::init_beldex_name_system("", false /*read_only*/));
   assert(init);
+
+  // The consensus code the generator runs (master_node_list::state_t) reads the FAKECHAIN fork
+  // table, a global the core sets only when it replays: without this, a test is generated under
+  // the previous test's forks, or none.
+  cryptonote::fakechain_hardforks = hard_forks;
 
   first_miner_.generate();
   beldex_blockchain_entry genesis = beldex_chain_generator::create_genesis_block(first_miner_, 1338224400);
@@ -867,6 +873,21 @@ static void fill_nonce_with_test_generator(test_generator *generator, cryptonote
     blk.timestamp++;
 }
 
+// Signs a mined block the way the daemon's block template does (Blockchain::create_block_template).
+// The key pair is the fixed one built into the daemon there; the core checks blocks against its
+// public half. It is a protocol constant, not an operator secret.
+static crypto::signature make_test_miner_security_signature(uint64_t height, const cryptonote::block& blk)
+{
+  crypto::secret_key skey;
+  crypto::public_key pkey;
+  tools::hex_to_type("8ebcfeacd9d82b1c2850a62ef2969483571f8bcfd86f59db9eb74d0002795705", skey);
+  tools::hex_to_type("1c5d23adfbba005ccaa1eb165b9ba700936e957aa3975600e2342ddfeb29b86b", pkey);
+  crypto::hash hash = cryptonote::make_security_hash_from(height, blk);
+  crypto::signature sig;
+  crypto::generate_signature(hash, pkey, skey, sig);
+  return sig;
+}
+
 void fill_nonce_with_beldex_generator(beldex_chain_generator const *generator, cryptonote::block& blk, const cryptonote::difficulty_type& diffic, uint64_t height)
 {
   cryptonote::randomx_longhash_context randomx_context = {};
@@ -1050,6 +1071,14 @@ bool beldex_chain_generator::block_begin(beldex_blockchain_entry &entry, beldex_
     }
   }
 
+  // Since HF12 the core rejects a mined (non-POS) block whose miner tx lacks a valid security
+  // signature over (height, prev_id, tx_hashes, timestamp); see Blockchain::handle_block_to_main_chain.
+  // All four are fixed by now. The nonce search at TEST_DEFAULT_DIFFICULTY (1) succeeds on the
+  // first try, so the timestamp does not move after this.
+  crypto::signature security_signature{};
+  if (!make_POS_block && blk.major_version >= cryptonote::hf::hf12_security_signature)
+    security_signature = make_test_miner_security_signature(height, blk);
+
   size_t target_block_weight = txs_weight + get_transaction_weight(blk.miner_tx);
   while (true)
   {
@@ -1061,7 +1090,8 @@ bool beldex_chain_generator::block_begin(beldex_blockchain_entry &entry, beldex_
                             blk.miner_tx,
                             miner_tx_context,
                             cryptonote::blobdata(),
-                            blk.major_version
+                            blk.major_version,
+                            security_signature
                             ))
       return false;
 
@@ -1788,11 +1818,36 @@ bool fill_tx_sources(std::vector<cryptonote::tx_source_entry>& sources, const st
         if (oi.spent) continue;
         if (!cryptonote::rules::is_output_unlocked(oi.unlock_time, cryptonote::get_block_height(blk_head),cryptonote::network_type::FAKECHAIN)) continue;
 
-        cryptonote::tx_source_entry ts;
         const auto& tx = *oi.p_tx;
+
+        // A staked output (a master node stake or a bridge bond: its key image is in the tx's
+        // key image proofs) is locked by consensus, so a wallet never picks it. Tests here never
+        // spend a stake after it unlocks, so it is skipped for good.
+        if (tx.type == cryptonote::txtype::stake || tx.type == cryptonote::txtype::bridge_registration)
+        {
+          cryptonote::tx_extra_tx_key_image_proofs proofs;
+          if (cryptonote::get_field_from_tx_extra(tx.extra, proofs) && !proofs.proofs.empty())
+          {
+            std::unordered_map<crypto::public_key, cryptonote::subaddress_index> subaddresses;
+            subaddresses[from.get_keys().m_account_address.m_spend_public_key] = {0, 0};
+            cryptonote::keypair in_ephemeral;
+            crypto::key_image img;
+            cryptonote::generate_key_image_helper(from.get_keys(), subaddresses, var::get<cryptonote::txout_to_key>(oi.out).key,
+                                                  get_tx_pub_key_from_extra(tx), get_additional_tx_pub_keys_from_extra(tx),
+                                                  oi.out_no, in_ephemeral, img, hw::get_device("default"));
+            if (std::any_of(proofs.proofs.begin(), proofs.proofs.end(), [&](const auto& p) { return p.key_image == img; }))
+              continue;
+          }
+        }
+
+        cryptonote::tx_source_entry ts;
         ts.amount = oi.amount;
         ts.real_output_in_tx_index = oi.out_no;
-        ts.real_out_tx_key = get_tx_pub_key_from_extra(tx); // incoming tx public key
+        // Incoming tx public key. A miner reward paid with the height's deterministic key has
+        // that key, not the one in its extra: spend it with the wrong one and the output is
+        // never recognised as this account's (as init_spent_output_indices already knows).
+        ts.real_out_tx_key = oi.deterministic_key_pair ? cryptonote::get_deterministic_keypair_from_height(oi.blk_height).pub
+                                                       : get_tx_pub_key_from_extra(tx);
         ts.real_out_additional_tx_keys = get_additional_tx_pub_keys_from_extra(tx);
         ts.mask = rct::identity();
         ts.rct = true;

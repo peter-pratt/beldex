@@ -484,6 +484,21 @@ constexpr uint64_t bridge_bond_unlock_blocks(network_type n)
 {
   return is_local_bridge_net(n) ? 360 : BRIDGE_BOND_UNLOCK_BLOCKS;
 }
+// How long a fault stays slashable: at least the bond's unlock window, so a member cannot
+// leave and take its bond back before a report about it lands. Committees, their key
+// attestations and departed members' signer keys are kept this long.
+constexpr uint64_t bridge_slash_evidence_blocks(network_type n)
+{
+  return bridge_bond_unlock_blocks(n);
+}
+static_assert(BRIDGE_BOND_UNLOCK_BLOCKS >= 30 * BRIDGE_EPOCH_BLOCKS);
+// At most this many slashes apply per bridge epoch; a later valid report waits for the next
+// epoch. A refused report does not use one up.
+inline constexpr uint64_t BRIDGE_SLASHES_PER_EPOCH = 1;
+// A mint approval (slash reason R10a) is judged only against a deposit at least this deep:
+// twice the watchers' finality depth (REORG_SAFETY_BUFFER_BLOCKS_POST_HF12, 11), so the
+// deposit a member saw is the one the chain holds.
+inline constexpr uint64_t BRIDGE_SLASH_DEPOSIT_DEPTH = 24;
 
 // Destination chains accepted for gateway bridge memos (HF22+).
 //

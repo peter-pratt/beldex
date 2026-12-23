@@ -267,6 +267,14 @@ for d in beldex-127.0.0.1-*/; do
     esac
   fi
 
+  # Slashing drills (slash-env.sh): only the node named in FAULT_DIR gets the fault; every other
+  # node gets it empty, so a stray exported FAULT can never make every node cheat. Needs a
+  # `--features serve-live,fault-injection` debug build (a release build refuses that feature).
+  fault=""
+  if [ -n "${FAULT_DIR:-}" ] && [ "${d%/}" = "${FAULT_DIR%/}" ]; then
+    fault="${FAULT:-}"
+    if [ -n "$fault" ]; then echo "!! ${d%/}: FAULT INJECTION ($fault): this node will equivocate and be slashed"; fi
+  fi
   echo "start ${d%/}: committee index $idx${node_relay:+  (relays mints)}"
   # (A waiting node still needs its own share key: it seals whatever set arrives later.)
   share_key_ready "$SOCKBASE/${d}devnet" "$share" || exit 1
@@ -312,6 +320,11 @@ for d in beldex-127.0.0.1-*/; do
   BRIDGE_SIGNER_WATCH_POLL_SECS="$POLL_SECS" \
   BRIDGE_SIGNER_RELEASE_GATEWAY="$RELEASE_GATEWAY" \
   BRIDGE_SIGNER_RELEASE_FEE="$RELEASE_FEE" \
+  BRIDGE_SIGNER_WIRE_V2="${BRIDGE_SIGNER_WIRE_V2:-}" \
+  BRIDGE_SIGNER_SLASH_MODE="${SLASH_MODE:-}" BRIDGE_SIGNER_SLASH_REASONS="${SLASH_REASONS:-}" \
+  BRIDGE_SIGNER_STARTUP_QUIET_SECS="${STARTUP_QUIET_SECS:-30}" \
+  BRIDGE_SIGNER_FIRST_START="${FIRST_START:-}" \
+  BRIDGE_SIGNER_FAULT="$fault" \
     "$SIGNER" serve >> "$TAG-${d%/}.log" 2>&1
   rc=$?
   # Supervised like systemd's Restart=always: 75 (the signer's share set moved) restarts at

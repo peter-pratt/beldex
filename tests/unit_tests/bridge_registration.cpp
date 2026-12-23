@@ -267,6 +267,27 @@ TEST(BridgeRegistration, committee_epoch_window_is_what_every_node_keeps)
   }
 }
 
+// Slash reports are not held to the window above: a report about a cheater must be able to land
+// for as long as its bond stays locked (the evidence window). Every node keeps each committee in
+// its state archive that long and one epoch more, which consensus lookups read whatever a node's
+// --store-quorum-history setting, so every node judges such a report alike.
+TEST(BridgeRegistration, slash_committees_are_kept_for_the_whole_evidence_window)
+{
+  for (auto nettype : {network_type::MAINNET, network_type::TESTNET, network_type::DEVNET, network_type::FAKECHAIN})
+  {
+    const uint64_t E = bridge_epoch_blocks(nettype);
+    const uint64_t keep = master_nodes::bridge_committee_retention_blocks(nettype);
+    EXPECT_GE(keep, bridge_slash_evidence_blocks(nettype) + E) << "nettype " << static_cast<int>(nettype);
+    EXPECT_GE(keep, master_nodes::BRIDGE_COMMITTEE_HISTORY_EPOCHS * E) << "nettype " << static_cast<int>(nettype);
+    EXPECT_GE(bridge_slash_evidence_blocks(nettype), bridge_bond_unlock_blocks(nettype))
+        << "a member must not be able to take its bond back before a report about it can land";
+  }
+  // On the public networks that is far longer than the acks' and attestations' window.
+  for (auto nettype : {network_type::MAINNET, network_type::TESTNET})
+    EXPECT_GT(master_nodes::bridge_committee_retention_blocks(nettype),
+              (master_nodes::BRIDGE_COMMITTEE_CONSENSUS_EPOCHS + 1) * bridge_epoch_blocks(nettype));
+}
+
 // --- G1-2: a pinned network refuses HF23 without its pins ---------------------------------
 TEST(BridgeRegistration, missing_pins_refuse_a_pinned_network)
 {

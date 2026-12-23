@@ -36,8 +36,26 @@ use cggmp21::supported_curves::Secp256k1;
 use cggmp21::ExecutionId;
 use round_based::state_machine::{wrap_protocol, ProceedResult, StateMachine};
 use round_based::{Incoming, MessageDestination, MessageType, Outgoing};
+use crate::pevm_blame::{Blamed, MessageLog, ProtocolFailure};
 use std::collections::BTreeSet;
 use std::sync::mpsc;
+
+/// A blamed party as the run's own ids name it.
+pub(crate) fn blamed_of(b: &cggmp21::keygen::Blame) -> Blamed {
+    Blamed { party: b.faulty_party, data_message: b.data_message, proof_message: b.proof_message }
+}
+
+/// The run's failure as a [`DriverError`]: a blame becomes [`DriverError::PevmBlame`] with a
+/// proof against each member its signed broadcasts prove (guide R5a).
+pub(crate) fn failure_error(f: ProtocolFailure, run_tag: &[u8; 32], log: &MessageLog) -> DriverError {
+    match f {
+        ProtocolFailure::Blame { check, what, blamed } => {
+            let (named, proofs) = crate::pevm_blame::prove(check, run_tag, log, &blamed);
+            DriverError::PevmBlame { what, named, proofs }
+        }
+        ProtocolFailure::Other(e) => DriverError::Protocol(e),
+    }
+}
 use std::time::{Duration, Instant};
 
 /// The cggmp21 threshold-keygen protocol message (see `cggmp21_real_dkg`).
@@ -130,11 +148,12 @@ fn run_keygen_unbudgeted<T: SessionTransport>(
     let hello = wire(epoch, tag, self_index, CGGMP_HELLO, &[]);
     let mut hello_failures = crate::wire::BarrierSendFailures::default();
     let mut seen: BTreeSet<u16> = BTreeSet::new();
-    let mut early: Vec<(u16, u8, Vec<u8>)> = Vec::new();
+    // Early frames keep their signatures: one may be what a blame points to (R5a).
+    let mut early: Vec<(u16, u8, Vec<u8>, Option<crate::wire_auth::SignedFrame>)> = Vec::new();
     let barrier_deadline = Instant::now() + timeout.min(Duration::from_secs(60));
     loop {
         crate::wire::note_barrier_send(&mut hello_failures, transport.broadcast(&hello));
-        while let Ok(Some(w)) = transport.poll() {
+        while let Ok(Some((w, frame))) = transport.poll_signed() {
             if w.leg != Leg::Pevm || w.epoch != epoch || w.payload_hash != tag {
                 continue;
             }
@@ -143,7 +162,7 @@ fn run_keygen_unbudgeted<T: SessionTransport>(
             if *kind == CGGMP_HELLO {
                 seen.insert(w.from);
             } else {
-                early.push((w.from, *kind, rest.to_vec())); // a real keygen frame — keep it
+                early.push((w.from, *kind, rest.to_vec(), frame.clone())); // a real keygen frame — keep it
             }
         }
         if seen.len() as u16 >= n - 1 {
@@ -162,12 +181,12 @@ fn run_keygen_unbudgeted<T: SessionTransport>(
     // see ours (and buffer any keygen frames that arrive meanwhile).
     for _ in 0..6 {
         crate::wire::note_barrier_send(&mut hello_failures, transport.broadcast(&hello));
-        while let Ok(Some(w)) = transport.poll() {
+        while let Ok(Some((w, frame))) = transport.poll_signed() {
             if w.leg == Leg::Pevm && w.epoch == epoch && w.payload_hash == tag {
                 if let SessionMsg::Round(payload) = &w.body {
                     if let Some((kind, rest)) = payload.split_first() {
                         if *kind != CGGMP_HELLO {
-                            early.push((w.from, *kind, rest.to_vec()));
+                            early.push((w.from, *kind, rest.to_vec(), frame.clone()));
                         }
                     }
                 }
@@ -186,7 +205,7 @@ fn run_keygen_unbudgeted<T: SessionTransport>(
     let eid_bytes = keygen_execution_id(committee, key_generation);
 
     // Protocol thread: drive the cggmp21 keygen state machine synchronously.
-    let proto = std::thread::spawn(move || -> Result<([u8; 33], Vec<u8>), String> {
+    let proto = std::thread::spawn(move || -> Result<([u8; 33], Vec<u8>), ProtocolFailure> {
         let mut rng = rand::rngs::OsRng;
         let eid = ExecutionId::new(&eid_bytes);
         let mut state = wrap_protocol(|party| async move {
@@ -202,28 +221,38 @@ fn run_keygen_unbudgeted<T: SessionTransport>(
             match state.proceed() {
                 ProceedResult::SendMsg(msg) => {
                     if out_tx.send(msg).is_err() {
-                        return Err("outgoing channel closed".into());
+                        return Err(ProtocolFailure::Other("outgoing channel closed".into()));
                     }
                 }
                 ProceedResult::NeedsOneMoreMessage => match in_rx.recv() {
                     Ok(m) => {
                         if state.received_msg(m).is_err() {
-                            return Err("state machine rejected a received message".into());
+                            return Err(ProtocolFailure::Other("state machine rejected a received message".into()));
                         }
                     }
-                    Err(_) => return Err("incoming channel closed (pump gone / timeout)".into()),
+                    Err(_) => return Err(ProtocolFailure::Other("incoming channel closed (pump gone / timeout)".into())),
                 },
                 ProceedResult::Yielded => {}
                 ProceedResult::Output(out) => {
-                    let share = out.map_err(|e| format!("keygen failed: {e}"))?;
+                    let share = out.map_err(|e| match e.blame() {
+                        Some((check, blamed)) => ProtocolFailure::Blame {
+                            check: match check {
+                                cggmp21::keygen::BlameCheck::InvalidDecommitment => Some(crate::pevm_blame::KEYGEN_DECOMMITMENT),
+                                cggmp21::keygen::BlameCheck::InvalidSchnorrProof => Some(crate::pevm_blame::KEYGEN_SCHNORR),
+                            },
+                            what: format!("keygen: {check:?}"),
+                            blamed: blamed.iter().map(blamed_of).collect(),
+                        },
+                        None => ProtocolFailure::Other(format!("keygen failed: {e}")),
+                    })?;
                     let x = share.shared_public_key().to_bytes(true); // compressed 33
                     let mut x33 = [0u8; 33];
                     x33.copy_from_slice(x.as_ref());
-                    let blob =
-                        serde_json::to_vec(&share).map_err(|e| format!("serialize share: {e}"))?;
+                    let blob = serde_json::to_vec(&share)
+                        .map_err(|e| ProtocolFailure::Other(format!("serialize share: {e}")))?;
                     return Ok((x33, blob));
                 }
-                ProceedResult::Error(err) => return Err(format!("state machine error: {err}")),
+                ProceedResult::Error(err) => return Err(ProtocolFailure::Other(format!("state machine error: {err}"))),
             }
         }
     });
@@ -234,9 +263,11 @@ fn run_keygen_unbudgeted<T: SessionTransport>(
 
     // Replay any keygen frames that arrived during the barrier (peers that started
     // ahead of us) so the protocol sees them as its first inbound messages.
-    for (from, kind, bytes) in early.drain(..) {
+    let mut log = MessageLog::default();
+    for (from, kind, bytes, frame) in early.drain(..) {
         if let Ok(msg) = serde_json::from_slice::<KeygenMsg>(&bytes) {
             let msg_type = if kind == CGGMP_BCAST { MessageType::Broadcast } else { MessageType::P2P };
+            log.record(next_id, from, kind == CGGMP_BCAST, frame);
             let _ = in_tx.send(Incoming { id: next_id, sender: from, msg_type, msg });
             next_id += 1;
         }
@@ -262,7 +293,7 @@ fn run_keygen_unbudgeted<T: SessionTransport>(
         // Feed all currently-ready inbound mesh frames to the protocol (cggmp21
         // exchanges many messages per round — draining one-at-a-time would crawl).
         loop {
-            let w = match transport.poll() {
+            let (w, frame) = match transport.poll_signed() {
                 Ok(Some(w)) => w,
                 Ok(None) => break,
                 Err(_) => break, // a single transport hiccup must not abort the DKG
@@ -280,6 +311,7 @@ fn run_keygen_unbudgeted<T: SessionTransport>(
             } else {
                 MessageType::P2P
             };
+            log.record(next_id, w.from, *kind == CGGMP_BCAST, frame);
             let incoming = Incoming { id: next_id, sender: w.from, msg_type, msg };
             next_id += 1;
             // If the protocol thread has ended, the receiver is gone — that's fine.
@@ -311,7 +343,7 @@ fn run_keygen_unbudgeted<T: SessionTransport>(
 
     match proto.join() {
         Ok(Ok((x33, blob))) => Ok((x33, blob)),
-        Ok(Err(e)) => Err(DriverError::Protocol(e)),
+        Ok(Err(e)) => Err(failure_error(e, &tag, &log)),
         Err(_) => Err(DriverError::Protocol("protocol thread panicked".into())),
     }
 }
@@ -334,13 +366,13 @@ pub mod live {
         use_curve: bool,
         timeout: Duration,
     ) -> Result<([u8; 33], Vec<u8>), DriverError> {
-        let mut transport = assemble_mesh(committee, self_index, identity, peers, use_curve)?;
+        let mut transport = assemble_mesh(committee, self_index, identity, peers, use_curve, crate::dkg_driver::live::key_generation_wire()?)?;
         run_cggmp21_keygen_over_transport(committee, self_index, key_generation, &mut transport, timeout)
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::wire::{MeshError, WireMsg};
     use sha3::{Digest, Keccak256};
@@ -437,5 +469,98 @@ mod tests {
             "OK: {t}-of-{n} cggmp21 keygen over the mesh agreed on wBDX signer 0x{}",
             eth_addr(&xs[0]).iter().map(|b| format!("{b:02x}")).collect::<String>()
         );
+    }
+
+    /// Run `run` on every member of a wire-v2 mock mesh where `cheater` tampers with what it
+    /// sends; each honest member that ends with a proven blame accuses on the same mesh.
+    /// Returns the honest members' results and completed reports (the cheater is not waited
+    /// for: it only times out).
+    pub(crate) fn run_with_cheater<F>(
+        c: &CommitteeView,
+        cheater: u16,
+        tamper: crate::pevm_blame::test_mesh::Tamper,
+        run: F,
+    ) -> Vec<(u16, Result<(), DriverError>, Vec<crate::slash::SignedSlashReport>)>
+    where
+        F: Fn(&CommitteeView, u16, &mut crate::pevm_blame::test_mesh::Ep) -> Result<(), DriverError> + Send + Sync + Clone + 'static,
+    {
+        use crate::pevm_blame::test_mesh;
+        let n = c.members.len() as u16;
+        let mesh = test_mesh::Mesh::new(n, tamper);
+        let handles: Vec<_> = (0..n)
+            .map(|i| {
+                let (mut ep, c, run) = (mesh.endpoint(i), c.clone(), run.clone());
+                (
+                    i,
+                    std::thread::spawn(move || {
+                        let r = run(&c, i, &mut ep);
+                        let reports = match &r {
+                            Err(DriverError::PevmBlame { proofs, .. }) if i != cheater => {
+                                let mut col = test_mesh::collector(i, [0x11; 32]);
+                                crate::pevm_blame::accuse_on_mesh(&mut ep, &c, i, &mut col, proofs, Duration::from_secs(30), Duration::from_millis(200))
+                            }
+                            _ => vec![],
+                        };
+                        (r, reports)
+                    }),
+                )
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter(|(i, _)| *i != cheater)
+            .map(|(i, h)| {
+                let (r, reports) = h.join().unwrap();
+                (i, r, reports)
+            })
+            .collect()
+    }
+
+    /// Every honest member's run names `cheater` with a proof of `check`, and ends with the
+    /// accusation against it signed by t+1 of them, none the cheater.
+    pub(crate) fn assert_accused_by_everyone(
+        c: &CommitteeView,
+        cheater: u16,
+        check: u8,
+        results: &[(u16, Result<(), DriverError>, Vec<crate::slash::SignedSlashReport>)],
+    ) {
+        let mut evidence = None;
+        for (i, r, reports) in results {
+            match r {
+                Err(DriverError::PevmBlame { named, proofs, .. }) => {
+                    assert!(named.contains(&cheater), "member {i}: {named:?}");
+                    assert_eq!(proofs.len(), 1, "member {i}");
+                    assert_eq!((proofs[0].accused, proofs[0].check), (cheater, check), "member {i}");
+                    assert!(proofs[0].frames.iter().all(|f| f.msg().is_some_and(|m| m.from == cheater)));
+                    // Every member that saw it holds the same evidence bytes.
+                    let e = evidence.get_or_insert_with(|| proofs[0].evidence.clone());
+                    assert_eq!(*e, proofs[0].evidence, "member {i}");
+                }
+                other => panic!("member {i}: expected member {cheater} blamed, got {other:?}"),
+            }
+            assert_eq!(reports.len(), 1, "member {i}: {reports:?}");
+            assert_eq!(reports[0].report.accused_index, cheater);
+            assert_eq!(reports[0].report.failing_check, crate::slash::FailingCheck::PevmProof);
+            assert!(reports[0].verify(c, &[0x11; 32]), "member {i}: t+1 valid signatures");
+            assert!(reports[0].accusers.iter().all(|(s, _)| *s != cheater));
+        }
+    }
+
+    /// Member 2 of 4 broadcasts a round-2 decommitment that does not open its round-1
+    /// commitment: every other member's run blames it with its two signed broadcasts, and
+    /// the members co-sign the accusation on the run's mesh.
+    #[test]
+    #[ignore = "runs the full cggmp21 keygen MPC across threads"]
+    fn a_bad_decommitment_is_accused_by_every_member_that_saw_it() {
+        crate::ffi::ensure_init().unwrap();
+        let (n, t, cheater) = (4u16, 3u16, 2u16);
+        let mut c = committee(n, t);
+        c.signer_keys = (0..n).map(|i| crate::pevm_blame::test_mesh::signer_keypair(i).1).collect();
+        let tamper = crate::pevm_blame::test_mesh::flip_hex_field(cheater, "Round2Broad", "decommit");
+        let results = run_with_cheater(&c, cheater, tamper, move |c, i, ep| {
+            let timeout = if i == cheater { Duration::from_secs(20) } else { Duration::from_secs(120) };
+            run_cggmp21_keygen_over_transport(c, i, 0, ep, timeout).map(|_| ())
+        });
+        assert_accused_by_everyone(&c, cheater, crate::pevm_blame::KEYGEN_DECOMMITMENT, &results);
     }
 }

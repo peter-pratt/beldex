@@ -48,6 +48,8 @@ namespace cryptonote
 class Blockchain;
 class BlockchainDB;
 struct checkpoint_t;
+struct bridge_mint_view;     // gateway_utils.h
+struct bridge_committee_key; // gateway_utils.h
 }; // namespace cryptonote
 
 namespace uptime_proof
@@ -74,9 +76,23 @@ namespace master_nodes
   static_assert(BRIDGE_COMMITTEE_CONSENSUS_EPOCHS >= 1 && BRIDGE_COMMITTEE_CONSENSUS_EPOCHS < BRIDGE_COMMITTEE_HISTORY_EPOCHS,
                 "the consensus window must stay inside the committee history every node keeps");
 
+  // How long, in blocks behind the short-term history, every node keeps a bridge epoch's committee
+  // in its state archive (which a consensus lookup reads, unlike the optional quorum history):
+  // the history above, or as long as a fault stays slashable and one epoch more, whichever is
+  // longer. Slash reports are judged against committees kept this long and are not held to the
+  // shorter window below: a cheater's bond stays locked for the whole evidence window, so a
+  // report about it must be able to land for as long. Rotation acks and key attestations use
+  // the window below.
+  constexpr uint64_t bridge_committee_retention_blocks(cryptonote::network_type nettype)
+  {
+    const uint64_t history = BRIDGE_COMMITTEE_HISTORY_EPOCHS * cryptonote::bridge_epoch_blocks(nettype);
+    const uint64_t slashable = cryptonote::bridge_slash_evidence_blocks(nettype) + cryptonote::bridge_epoch_blocks(nettype);
+    return history > slashable ? history : slashable;
+  }
+
   // Whether a transaction checked at `height` (the height of the block it would be in) may name
   // committee `epoch`: no more than BRIDGE_COMMITTEE_CONSENSUS_EPOCHS before the current epoch,
-  // and not after it. Sets `reason` when it may not.
+  // and not after it. Sets `reason` when it may not. Not used for slash reports (see above).
   bool bridge_epoch_recent_enough(uint64_t epoch, uint64_t height, cryptonote::network_type nettype, std::string& reason);
 
   // G1-2: what a network that takes its bridge identities only from pins
@@ -307,11 +323,48 @@ namespace master_nodes
     std::vector<bridge_chain_epoch> serving_key_epoch;
     uint64_t                        unlock_height = 0;
 
+    // A slashed bond, or one slashed after its member left: never released.
+    bool is_forfeited() const { return unlock_height == std::numeric_limits<uint64_t>::max(); }
+
     BEGIN_SERIALIZE_OBJECT()
       FIELD(master_node)
       FIELD(key_images)
       FIELD(serving_key_epoch)
       VARINT_FIELD(unlock_height)
+    END_SERIALIZE()
+  };
+
+  // A seat that left while its bond was held (bridge_departed_bond), kept while that bond is:
+  // a report about a fault it committed before it left is checked against the key it signed
+  // with then, and forfeits the bond of that seat only. A node that left more than once has
+  // one of these per seat; the one that sat in a committee is the latest registered by the
+  // committee's height. (Slashing, HF23.)
+  struct bridge_departed_signer
+  {
+    crypto::public_key             master_node{};
+    crypto::ed25519_public_key     signer_ed25519{};
+    // The seat's registration height, and its bond's key images (bridge_departed_bond::key_images).
+    // Both zero/empty for a seat kept before they were (state version 11): such a seat matches
+    // any committee height, and answers with the held bonds no other seat of its node claims.
+    uint64_t                       registration_height = 0;
+    std::vector<crypto::key_image> key_images;
+
+    BEGIN_SERIALIZE_OBJECT()
+      FIELD(master_node)
+      FIELD(signer_ed25519)
+      VARINT_FIELD(registration_height)
+      FIELD(key_images)
+    END_SERIALIZE()
+  };
+  // bridge_departed_signer as state version 11 kept it: read only, to load such a state.
+  struct bridge_departed_signer_v11
+  {
+    crypto::public_key         master_node{};
+    crypto::ed25519_public_key signer_ed25519{};
+
+    BEGIN_SERIALIZE_OBJECT()
+      FIELD(master_node)
+      FIELD(signer_ed25519)
     END_SERIALIZE()
   };
 
@@ -907,6 +960,24 @@ namespace master_nodes
     /// HF23: whether a new bridge seat may register: fewer than BRIDGE_SEAT_CAP seats are
     /// registered and not leaving. Past the cap a registration is refused, not queued.
     bool bridge_seat_open() const;
+    /// HF23: whether a registered seat other than `except`'s already uses this signer key. A
+    /// signer key belongs to one seat only, or a slash report could not tell who signed.
+    bool bridge_signer_key_in_use(const crypto::ed25519_public_key& key, const crypto::public_key& except) const;
+    /// HF23: the checks block processing applies to a slash report, against the current state,
+    /// for the next block: its committee and evidence (state_t::check_bridge_slash, with the
+    /// chain as the mint view), the accused not already slashed (a reason containing "is
+    /// already slashed (idempotent)"), and the per-epoch cap. Used before relay and by the
+    /// `bridge.slash_report` intake. Fills `accused` when the committee resolves.
+    bool check_bridge_slash(const cryptonote::tx_extra_bridge_slash& slash, std::string& reason,
+                            crypto::public_key* accused = nullptr) const;
+    /// HF23: slashes applied in the current bridge epoch (at most BRIDGE_SLASHES_PER_EPOCH).
+    uint64_t bridge_slashes_this_epoch() const;
+    /// HF23: departed members' signer keys kept while their bonds are held.
+    std::vector<bridge_departed_signer> get_bridge_departed_signers() const
+    {
+      std::lock_guard lock{m_mn_mutex};
+      return m_state.bridge_departed_signers;
+    }
     /// HF23: may the bridge gateway's owner move from `current` to `next`? (check_bridge_owner_change)
     bool check_owner_change(const cryptonote::gateway_owner_key_v& current,
                             const cryptonote::gateway_owner_key_v& next,
@@ -1141,8 +1212,8 @@ namespace master_nodes
 
     struct state_serialized
     {
-      enum struct version_t : uint8_t { version_0, version_1_serialize_hash, version_2_bridge_rotation, version_3_bridge_gateway_owner, version_4_bridge_chain_contract, version_5_bridge_departed_bond, version_6_bridge_key_attestation, version_7_bridge_standby_liveness, version_8_bridge_standby_rounds, version_9_bridge_standby_checkins, version_10_bridge_pauses, count, };
-      static version_t get_version(cryptonote::hf /*hf_version*/) { return version_t::version_10_bridge_pauses; }
+      enum struct version_t : uint8_t { version_0, version_1_serialize_hash, version_2_bridge_rotation, version_3_bridge_gateway_owner, version_4_bridge_chain_contract, version_5_bridge_departed_bond, version_6_bridge_key_attestation, version_7_bridge_standby_liveness, version_8_bridge_standby_rounds, version_9_bridge_standby_checkins, version_10_bridge_pauses, version_11_bridge_slash, version_12_bridge_departed_seats, count, };
+      static version_t get_version(cryptonote::hf /*hf_version*/) { return version_t::version_12_bridge_departed_seats; }
 
       version_t                              version;
       uint64_t                               height;
@@ -1162,6 +1233,9 @@ namespace master_nodes
       std::vector<bridge_standby_round_checkin_set> bridge_standby_round_checkins; // HF23: parallel to bridge_standby_rounds
       std::vector<bridge_standby_missed_checkin> bridge_standby_missed_checkins; // HF23: seats drawn last
       std::vector<bridge_pause_record>       bridge_pauses;           // HF23: seats paused by an absence report
+      uint64_t                               bridge_slash_epoch = 0;  // HF23: the bridge epoch bridge_slash_count counts in
+      uint64_t                               bridge_slash_count = 0;  // HF23: slashes applied in bridge_slash_epoch
+      std::vector<bridge_departed_signer>    bridge_departed_signers; // HF23: departed members' signer keys
 
       BEGIN_SERIALIZE()
         ENUM_FIELD(version, version < version_t::count)
@@ -1197,6 +1271,31 @@ namespace master_nodes
         }
         if (version >= version_t::version_10_bridge_pauses)
           FIELD(bridge_pauses);
+        if (version >= version_t::version_11_bridge_slash)
+        {
+          VARINT_FIELD(bridge_slash_epoch);
+          VARINT_FIELD(bridge_slash_count);
+        }
+        if (version >= version_t::version_12_bridge_departed_seats)
+        {
+          FIELD(bridge_departed_signers);
+        }
+        else if (version == version_t::version_11_bridge_slash)
+        {
+          // The version-11 layout: no seat heights or bond key images. Loaded as seats kept
+          // without them (see bridge_departed_signer).
+          std::vector<bridge_departed_signer_v11> v11;
+          if constexpr (Archive::is_serializer)
+            for (const auto &d : bridge_departed_signers)
+              v11.push_back(bridge_departed_signer_v11{d.master_node, d.signer_ed25519});
+          FIELD_N("bridge_departed_signers", v11);
+          if constexpr (Archive::is_deserializer)
+          {
+            bridge_departed_signers.clear();
+            for (const auto &d : v11)
+              bridge_departed_signers.push_back(bridge_departed_signer{d.master_node, d.signer_ed25519, 0, {}});
+          }
+        }
       END_SERIALIZE()
     };
 
@@ -1252,6 +1351,13 @@ namespace master_nodes
       std::vector<bridge_standby_missed_checkin> bridge_standby_missed_checkins;
       // Seats an absence report paused (bridge_pause_record), until their pause ends.
       std::vector<bridge_pause_record>       bridge_pauses;
+      // Slashing (HF23): at most BRIDGE_SLASHES_PER_EPOCH apply per bridge epoch; these count
+      // the applied ones in the epoch `bridge_slash_epoch` (block height / epoch blocks).
+      uint64_t                               bridge_slash_epoch = 0;
+      uint64_t                               bridge_slash_count = 0;
+      // The signer keys of members that left while a bond of theirs is held (see
+      // bridge_departed_signer).
+      std::vector<bridge_departed_signer>    bridge_departed_signers;
       master_node_list*                     mn_list;
 
       state_t(master_node_list* mnl) : mn_list{mnl} {}
@@ -1297,7 +1403,50 @@ namespace master_nodes
       // report's epoch (see bridge_committee_resolver).
       bool process_bridge_slash_tx(cryptonote::network_type nettype, cryptonote::block const &block,
                                    const cryptonote::transaction& tx,
-                                   const bridge_committee_resolver& resolve_committee);
+                                   const bridge_committee_resolver& resolve_committee,
+                                   const cryptonote::bridge_mint_view* mint = nullptr);
+      // Everything a slash report needs to be applied to this state, short of the per-epoch
+      // cap: its committee resolves (`resolve_committee` for an epoch's, the attestation
+      // records for a standby round's), the accused's key is the one it held for that
+      // committee (bridge_accused_signer_key), and its evidence verifies against the
+      // committee's attested keys and `mint`. Fills the accused. False with `reason` otherwise.
+      bool check_bridge_slash(const cryptonote::tx_extra_bridge_slash& op, cryptonote::network_type nettype,
+                              const bridge_committee_resolver& resolve_committee,
+                              const cryptonote::bridge_mint_view* mint, crypto::public_key& accused,
+                              std::string& reason) const;
+      // The signer key a report about committee member `accused` is checked against, for the
+      // committee selected at `committee_height`: its seat's, if that seat already existed then
+      // (all-zero once forfeited); else the key of its departed seat that sat in that committee
+      // (bridge_departed_seat), while that seat's bond is held and not forfeited; else all-zero
+      // (it can no longer be slashed, and cannot accuse).
+      crypto::ed25519_public_key bridge_accused_signer_key(const crypto::public_key& accused,
+                                                           uint64_t committee_height) const;
+      // The signer key member `pk` held in the committee selected at `committee_height`, whatever
+      // has become of it since: its seat's, if that seat already existed then (forfeited or not);
+      // else that of its departed seat that sat in that committee (bridge_departed_seat), while
+      // that seat is kept; else all-zero. Authenticates a message it sent then, as a mint
+      // approval's proposal; never makes it answer or count as an accuser.
+      crypto::ed25519_public_key bridge_member_signer_key(const crypto::public_key& pk,
+                                                          uint64_t committee_height) const;
+      // The departed seat of `accused` that sat in the committee selected at `committee_height`:
+      // the latest of its departed seats registered by then. Null if it has none.
+      const bridge_departed_signer* bridge_departed_seat(const crypto::public_key& accused,
+                                                         uint64_t committee_height) const;
+      // Whether held bond `b` is the bond of `accused`'s departed seat `seat` (bridge_departed_seat).
+      // With no seat, or one kept without its key images, the bonds of `accused` no recorded seat
+      // claims.
+      bool bridge_bond_of_seat(const bridge_departed_bond& b, const crypto::public_key& accused,
+                               const bridge_departed_signer* seat) const;
+      // The keys the committee of `epoch` (or of standby round `round_height`, if not 0)
+      // generated and attested: what its signing runs' messages are bound to.
+      std::vector<cryptonote::bridge_committee_key> bridge_committee_keys(uint64_t epoch, uint64_t round_height) const;
+      // Whether a slash may still apply at `block_height`: fewer than BRIDGE_SLASHES_PER_EPOCH
+      // applied in its bridge epoch.
+      bool check_bridge_slash_cap(cryptonote::network_type nettype, uint64_t block_height) const;
+      // Count an applied slash at `block_height`.
+      void count_bridge_slash(cryptonote::network_type nettype, uint64_t block_height);
+      // Whether a registered seat other than `except`'s uses bridge signer key `key`.
+      bool bridge_signer_key_in_use(const crypto::ed25519_public_key& key, const crypto::public_key& except) const;
       // Returns true if a committee-attested wBDX rotation observation advanced this
       // state's observed key epoch for some chain (HF23, H.6.3). `resolve_committee`
       // supplies the committee that observed + signed the ack (its L1 epoch).

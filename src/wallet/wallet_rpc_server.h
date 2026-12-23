@@ -159,6 +159,7 @@ namespace tools
     wallet_rpc::BRIDGE_REGISTER::response                 invoke(wallet_rpc::BRIDGE_REGISTER::request&& req);
     wallet_rpc::BRIDGE_UNBOND::response                   invoke(wallet_rpc::BRIDGE_UNBOND::request&& req);
     wallet_rpc::BRIDGE_ROTATION_ACK::response             invoke(wallet_rpc::BRIDGE_ROTATION_ACK::request&& req);
+    wallet_rpc::BRIDGE_SLASH::response                    invoke(wallet_rpc::BRIDGE_SLASH::request&& req);
     wallet_rpc::GATEWAY_TAKEOVER_CANCEL::response         invoke(wallet_rpc::GATEWAY_TAKEOVER_CANCEL::request&& req);
     wallet_rpc::GATEWAY_TAKEOVER_STEP::response           invoke(wallet_rpc::GATEWAY_TAKEOVER_STEP::request&& req);
     wallet_rpc::BRIDGE_KEY_ATTESTATION::response          invoke(wallet_rpc::BRIDGE_KEY_ATTESTATION::request&& req);

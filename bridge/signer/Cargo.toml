@@ -66,6 +66,11 @@ live-pevm-dkg = ["cggmp21-interop", "omq-mesh", "dep:rand"]
 # The test suites that need them enable this (CI and run-ignored-tests.sh do).
 cggmp21-test-dealer = ["cggmp21-interop", "cggmp21/spof"]
 
+# Slashing drills and tests (guide 7.13): `BRIDGE_SIGNER_FAULT` makes this node send two
+# versions of the named once-only messages. Test builds only: `src/fault.rs` refuses to
+# compile it without debug assertions, so a release build never carries it.
+fault-injection = []
+
 # Phase B.9 committee read: the OMQ client that calls beldexd's bridge.committee.
 # Needs libzmq at build/link time (the `zmq` crate). The JSON reply parser lives
 # in `committee` and is std-only / tested by default; only the transport is gated.
@@ -158,3 +163,7 @@ hex          = "0.4"
 # libzmq built WITH CURVE (upstream zmq-sys 0.12.0 builds it without). See bridge/vendor/README.md.
 [patch.crates-io]
 zmq-sys = { path = "../vendor/zmq-sys" }
+# cggmp21 0.6.3 and cggmp21-keygen 0.5.0, vendored with one read-only change: a `blame()`
+# accessor on the keygen and key-refresh errors (slashing R5a). See third_party/README.md.
+cggmp21 = { path = "third_party/cggmp21" }
+cggmp21-keygen = { path = "third_party/cggmp21-keygen" }

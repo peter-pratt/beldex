@@ -807,6 +807,9 @@ namespace cryptonote::rpc {
             {"height", x.height},
             {"transcript_root", tools::type_to_hex(x.transcript_root)},
             {"accusers", std::move(accusers)},
+            {"round_height", x.round_height},
+            {"evidence_kind", x.evidence_kind},
+            {"evidence", oxenc::to_hex(x.evidence.begin(), x.evidence.end())},
         });
       }
       void operator()(const tx_extra_bridge_rotation_ack& x) {
@@ -4874,6 +4877,7 @@ namespace cryptonote::rpc {
           {"registration_height", bs.registration_height},
           {"requested_unbond_height", bs.requested_unbond_height},
           {"bond_unlock_height", bs.bond_unlock_height},
+          {"forfeited", bs.is_forfeited()},
           {"serving_key_epoch", std::move(serving)}};
       for (const auto &p : pauses)
         if (p.master_node_pubkey == e.pubkey)
@@ -4913,9 +4917,23 @@ namespace cryptonote::rpc {
         baseline.push_back(json{{"chain_id", ce.chain_id}, {"key_epoch", ce.key_epoch}});
       departed.push_back(json{{"master_node", tools::type_to_hex(db.master_node)},
                               {"unlock_height", db.unlock_height},
+                              {"forfeited", db.is_forfeited()},
                               {"serving_key_epoch", std::move(baseline)}});
     }
     cmd.response["departed_bonds"] = std::move(departed);
+    // Slashing: the committees whose keys slash reports are checked against (attested keys),
+    // and how much of this epoch's slash cap is used.
+    auto key_committees = json::array();
+    for (const auto &r : m_core.get_master_node_list().get_bridge_key_attestations())
+      if (r.attested_height != 0)
+        key_committees.push_back(json{{"committee_epoch", r.epoch},
+                                      {"round_height", r.round_height},
+                                      {"pgw_key", tools::type_to_hex(r.pgw_vk)},
+                                      {"pevm_address", tools::type_to_hex(r.pevm_address)},
+                                      {"attested_height", r.attested_height}});
+    cmd.response["key_committees"]     = std::move(key_committees);
+    cmd.response["slashes_this_epoch"] = m_core.get_master_node_list().bridge_slashes_this_epoch();
+    cmd.response["slashes_per_epoch"]  = cryptonote::BRIDGE_SLASHES_PER_EPOCH;
     cmd.response["status"]             = STATUS_OK;
   }
 

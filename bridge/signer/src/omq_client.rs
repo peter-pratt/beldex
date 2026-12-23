@@ -242,6 +242,19 @@ impl OmqCommitteeClient {
     /// already recorded is a harmless no-op, so whichever member assembles threshold
     /// first may submit without coordinating.
     pub fn submit_rotation_ack(&self, submission_json: &str) -> Result<String, String> {
+        self.submit(b"bridge.rotation_ack", b"bridgesig-rotation-ack", submission_json)
+    }
+
+    /// Submit a slash report to `bridge.slash_report` (guide 7.10, 7.15). The daemon runs the
+    /// check consensus will and returns `{"slash_hex": ...}` (the `tx_extra`) for a wallet to
+    /// put in a transaction; a refused report comes back as an error with the daemon's reason
+    /// (a final one says the bond is already slashed or forfeited).
+    pub fn submit_slash_report(&self, submission_json: &str) -> Result<String, String> {
+        self.submit(b"bridge.slash_report", b"bridgesig-slash-report", submission_json)
+    }
+
+    /// `[command, correlation tag, json]`, then the reply's **status** before its payload.
+    fn submit(&self, command: &[u8], tag: &[u8], submission_json: &str) -> Result<String, String> {
         let sock = self.ctx.socket(zmq::DEALER).map_err(|e| format!("socket: {e}"))?;
         sock.set_linger(0).map_err(|e| format!("set_linger: {e}"))?;
         sock.connect(&self.endpoint)
@@ -252,14 +265,7 @@ impl OmqCommitteeClient {
         // it was handed: the submission JSON, echoed. That reads exactly like a success,
         // which is how this went unnoticed — the acknowledgement never reached consensus,
         // so `observed_key_epoch` never advanced and no departed member's bond could unlock.
-        sock.send_multipart(
-            [
-                b"bridge.rotation_ack".as_slice(),
-                b"bridgesig-rotation-ack".as_slice(),
-                submission_json.as_bytes(),
-            ],
-            0,
-        )
+        sock.send_multipart([command, tag, submission_json.as_bytes()], 0)
         .map_err(|e| format!("send: {e}"))?;
 
         let ms = self.timeout.as_millis() as i64;

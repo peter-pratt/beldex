@@ -1,0 +1,142 @@
+diff -ruN -x Cargo.lock -x .cargo-ok a/cggmp21/src/key_refresh.rs b/cggmp21/src/key_refresh.rs
+--- a/cggmp21/src/key_refresh.rs	2006-07-24 06:51:28.000000000 +0530
++++ b/cggmp21/src/key_refresh.rs	2026-12-06 22:26:48.601206185 +0530
+@@ -404,6 +404,63 @@
+     Round1NotReliable,
+ }
+ 
++// ---- Beldex bridge: read-only blame accessor (see third_party/README.md) ----
++
++/// The check a blamed party failed (one per abort reason).
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum BlameCheck {
++    /// decommitment doesn't match commitment
++    InvalidDecommitment,
++    /// provided invalid schnorr proof
++    InvalidSchnorrProof,
++    /// provided invalid proof for Rmod
++    InvalidModProof,
++    /// provided invalid proof for Rfac
++    InvalidFacProof,
++    /// N, s and t parameters are invalid (or the Paillier key is too small)
++    InvalidRingPedersenParameters,
++    /// X is malformed
++    InvalidX,
++    /// x doesn't correspond to X
++    InvalidXShare,
++    /// party sent a message with missing data
++    InvalidDataSize,
++    /// party message could not be decrypted
++    PaillierDec,
++    /// round 1 was not reliable
++    Round1NotReliable,
++}
++
++pub use crate::keygen::Blame;
++
++impl KeyRefreshError {
++    /// The failed check and the parties blamed, when the protocol was aborted by other
++    /// parties; `None` for any other error. Reading it changes nothing.
++    pub fn blame(&self) -> Option<(BlameCheck, Vec<Blame>)> {
++        let Reason::Aborted(aborted) = &self.0 else { return None };
++        let check = match &aborted.reason {
++            ProtocolAbortReason::InvalidDecommitment => BlameCheck::InvalidDecommitment,
++            ProtocolAbortReason::InvalidSchnorrProof => BlameCheck::InvalidSchnorrProof,
++            ProtocolAbortReason::InvalidModProof => BlameCheck::InvalidModProof,
++            ProtocolAbortReason::InvalidFacProof => BlameCheck::InvalidFacProof,
++            ProtocolAbortReason::InvalidRingPedersenParameters => BlameCheck::InvalidRingPedersenParameters,
++            ProtocolAbortReason::InvalidX => BlameCheck::InvalidX,
++            ProtocolAbortReason::InvalidXShare => BlameCheck::InvalidXShare,
++            ProtocolAbortReason::InvalidDataSize => BlameCheck::InvalidDataSize,
++            ProtocolAbortReason::PaillierDec => BlameCheck::PaillierDec,
++            ProtocolAbortReason::Round1NotReliable => BlameCheck::Round1NotReliable,
++        };
++        Some((
++            check,
++            aborted
++                .parties
++                .iter()
++                .map(|b| Blame { faulty_party: b.faulty_party, data_message: b.data_message, proof_message: b.proof_message })
++                .collect(),
++        ))
++    }
++}
++
+ macro_rules! make_factory {
+     ($function:ident, $reason:ident) => {
+         fn $function(parties: Vec<AbortBlame>) -> Self {
+diff -ruN -x Cargo.lock -x .cargo-ok a/cggmp21/src/lib.rs b/cggmp21/src/lib.rs
+--- a/cggmp21/src/lib.rs	2006-07-24 06:51:28.000000000 +0530
++++ b/cggmp21/src/lib.rs	2026-12-06 22:27:24.188730835 +0530
+@@ -300,6 +300,10 @@
+ #![cfg_attr(not(test), forbid(unused_crate_dependencies))]
+ #![cfg_attr(docsrs, feature(doc_cfg))]
+ 
++// Beldex bridge: built here as a path dependency, so this crate's own lints apply (a registry
++// build caps them). `key-share` is used only with `spof`. See third_party/README.md.
++use ::key_share as _;
++
+ #[cfg(feature = "hd-wallet")]
+ pub use hd_wallet;
+ pub use {
+@@ -342,6 +346,8 @@
+         msg, GenericKeygenBuilder, KeygenBuilder, KeygenError, NonThreshold,
+         ThresholdKeygenBuilder, WithThreshold,
+     };
++    // Beldex bridge: the read-only blame accessor's types (see third_party/README.md).
++    pub use cggmp21_keygen::{Blame, BlameCheck};
+ 
+     pub use msg::non_threshold::Msg as NonThresholdMsg;
+     pub use msg::threshold::Msg as ThresholdMsg;
+diff -ruN -x Cargo.lock -x .cargo-ok a/cggmp21-keygen/src/lib.rs b/cggmp21-keygen/src/lib.rs
+--- a/cggmp21-keygen/src/lib.rs	2006-07-24 06:51:28.000000000 +0530
++++ b/cggmp21-keygen/src/lib.rs	2026-12-06 22:26:48.600996914 +0530
+@@ -349,6 +349,48 @@
+     MissingChainCode(Vec<utils::AbortBlame>),
+ }
+ 
++// ---- Beldex bridge: read-only blame accessor (see third_party/README.md) ----
++
++/// The check a blamed party failed, for the aborts that name a party with its messages.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum BlameCheck {
++    /// Its decommitment does not open its commitment.
++    InvalidDecommitment,
++    /// Its Schnorr proof does not verify.
++    InvalidSchnorrProof,
++}
++
++/// A blamed party and the ids (as the caller gave them to the incoming messages) of the
++/// messages that show it: the data, and the proof related to it.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct Blame {
++    /// Party which can be blamed for breaking the protocol
++    pub faulty_party: PartyIndex,
++    /// Message with initial data
++    pub data_message: MsgId,
++    /// Message with some kind of proof related to the data
++    pub proof_message: MsgId,
++}
++
++impl KeygenError {
++    /// The failed check and the parties blamed, when the protocol was aborted by parties it
++    /// names with their messages; `None` for any other error. Reading it changes nothing.
++    pub fn blame(&self) -> Option<(BlameCheck, Vec<Blame>)> {
++        let (check, parties) = match &self.0 {
++            Reason::Aborted(KeygenAborted::InvalidDecommitment(p)) => (BlameCheck::InvalidDecommitment, p),
++            Reason::Aborted(KeygenAborted::InvalidSchnorrProof(p)) => (BlameCheck::InvalidSchnorrProof, p),
++            _ => return None,
++        };
++        Some((
++            check,
++            parties
++                .iter()
++                .map(|b| Blame { faulty_party: b.faulty_party, data_message: b.data_message, proof_message: b.proof_message })
++                .collect(),
++        ))
++    }
++}
++
+ #[derive(Debug, displaydoc::Display)]
+ #[cfg_attr(feature = "std", derive(thiserror::Error))]
+ enum Bug {

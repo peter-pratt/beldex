@@ -141,6 +141,14 @@ pub const DKG_ROUND2: u8 = 2;
 /// "I am here": exchanged before round 1 so no round package goes to a peer whose
 /// listener is not up yet.
 pub const DKG_HELLO: u8 = 0;
+/// The echo round (R4): once every round-1 package is in, each member broadcasts
+/// `DKG_ECHO ‖ n × SHA-256(round-1 package as received)`, in sender-index order. A member
+/// that sent two different round-1 packages is caught before round 2 starts. Once-only
+/// (check 7): two different echoes from one member are proof.
+pub const DKG_ECHO: u8 = 3;
+/// Round 2 addressed to one recipient (R3, wire v2): `DKG_ROUND2_TO ‖ recipient (u16 LE) ‖
+/// package`, so a signed round-2 message names whom its secret share was for.
+pub const DKG_ROUND2_TO: u8 = 4;
 
 /// Encode a DKG package for the wire: `[round][package…]`. Rides inside a
 /// `SessionMsg::Round` so it inherits the mesh's per-message authentication (S4)

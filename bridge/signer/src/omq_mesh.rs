@@ -140,6 +140,13 @@ impl MeshAuth {
         MeshAuth { signer, book: AuthKeyBook::from_members(verifier, members) }
     }
 
+    /// Sign and accept per `wire` (wire v2 binds every frame to the network and the key the
+    /// mesh serves: see [`crate::wire_auth::WireCtx`]). Without it the mesh is wire v1.
+    pub fn with_wire(mut self, wire: crate::wire_auth::WireCtx) -> MeshAuth {
+        self.book = self.book.with_wire(wire);
+        self
+    }
+
     /// Build the mesh-auth context directly from a consensus committee view: the
     /// key book is keyed by each member's `signer_ed25519` as reported on
     /// `bridge.committee` (`CommitteeView::auth_members`). This is the intended
@@ -329,7 +336,8 @@ impl OmqPeerTransport {
     /// authentication is enabled, plain `encode()` otherwise (test path only).
     fn frame_out(&self, msg: &WireMsg) -> Result<Vec<u8>, MeshError> {
         match &self.auth {
-            Some(a) => crate::wire_auth::sign_wire(a.signer.as_ref(), msg)
+            // v1 or v2 as this mesh's wire context says (see `MeshAuth::with_wire`).
+            Some(a) => crate::wire_auth::sign_wire_ctx(a.signer.as_ref(), a.book.wire(), msg)
                 .map_err(|e| MeshError::Io(format!("sign: {e}"))),
             None => Ok(msg.encode()),
         }
@@ -338,13 +346,13 @@ impl OmqPeerTransport {
     /// Decode-and-authenticate an inbound frame. With auth enabled, a frame that
     /// fails authentication is a [`MeshError::Auth`] (the caller drops it); with
     /// auth disabled it is a plain decode.
-    fn frame_in(&self, bytes: &[u8]) -> Result<WireMsg, MeshError> {
+    fn frame_in(&self, bytes: &[u8]) -> Result<(WireMsg, Option<crate::wire_auth::SignedFrame>), MeshError> {
         match &self.auth {
             Some(a) => a
                 .book
-                .authenticate(bytes)
+                .authenticate_with_proof(bytes)
                 .map_err(|e| MeshError::Auth(format!("{e:?}"))),
-            None => WireMsg::decode(bytes).map_err(MeshError::Decode),
+            None => WireMsg::decode(bytes).map(|m| (m, None)).map_err(MeshError::Decode),
         }
     }
 
@@ -365,11 +373,37 @@ impl SessionTransport for OmqPeerTransport {
     /// Every peer is tried, whatever happens to the others: one peer that cannot take the
     /// frame must not keep it from the peers after it in the map.
     fn broadcast(&mut self, msg: &WireMsg) -> Result<(), MeshError> {
+        // Test builds only (`bad-share` and the other forgeries): every peer gets the same one.
+        #[cfg(feature = "fault-injection")]
+        let bad;
+        #[cfg(feature = "fault-injection")]
+        let msg = match crate::fault::process_plan().and_then(|p| p.forge(msg)) {
+            Some(forged) => {
+                bad = forged;
+                &bad
+            }
+            None => msg,
+        };
         let bytes = self.frame_out(msg)?;
+        // Test builds only (guide 7.13): odd-indexed peers get a second, properly signed version.
+        #[cfg(feature = "fault-injection")]
+        let second = match crate::fault::process_plan().filter(|p| p.splits(msg)) {
+            Some(_) => {
+                crate::fault::note_split(msg);
+                Some(self.frame_out(&crate::fault::second_version(msg))?)
+            }
+            None => None,
+        };
         let indices: Vec<u16> = self.peers.keys().copied().collect();
         let failed: Vec<(u16, String)> = indices
             .into_iter()
-            .filter_map(|idx| self.send_peer(idx, &bytes).err().map(|why| (idx, why)))
+            .filter_map(|idx| {
+                #[cfg(feature = "fault-injection")]
+                if let (Some(second), 1) = (&second, idx % 2) {
+                    return self.send_peer(idx, second).err().map(|why| (idx, why));
+                }
+                self.send_peer(idx, &bytes).err().map(|why| (idx, why))
+            })
             .collect();
         if failed.is_empty() {
             Ok(())
@@ -379,6 +413,25 @@ impl SessionTransport for OmqPeerTransport {
     }
 
     fn send_to(&mut self, peer_index: u16, msg: &WireMsg) -> Result<(), MeshError> {
+        #[cfg(feature = "fault-injection")]
+        let bad;
+        #[cfg(feature = "fault-injection")]
+        let msg = match crate::fault::process_plan().and_then(|p| p.forge(msg)) {
+            Some(forged) => {
+                bad = forged;
+                &bad
+            }
+            None => msg,
+        };
+        #[cfg(feature = "fault-injection")]
+        if peer_index % 2 == 1 && crate::fault::process_plan().is_some_and(|p| p.splits(msg)) {
+            crate::fault::note_split(msg);
+            let bytes = self.frame_out(&crate::fault::second_version(msg))?;
+            if !self.peers.contains_key(&peer_index) {
+                return Err(MeshError::UnknownPeer(peer_index));
+            }
+            return self.send_peer(peer_index, &bytes).map_err(|why| MeshError::Undelivered(vec![(peer_index, why)]));
+        }
         let bytes = self.frame_out(msg)?;
         if !self.peers.contains_key(&peer_index) {
             return Err(MeshError::UnknownPeer(peer_index));
@@ -387,6 +440,18 @@ impl SessionTransport for OmqPeerTransport {
     }
 
     fn poll(&mut self) -> Result<Option<WireMsg>, MeshError> {
+        Ok(self.poll_signed()?.map(|(m, _)| m))
+    }
+
+    fn verify_forwarded(&self, inner: &[u8]) -> Option<(WireMsg, crate::wire_auth::SignedFrame)> {
+        self.auth.as_ref()?.book.verify_forwarded(inner).ok()
+    }
+
+    fn sends_v2(&self) -> bool {
+        self.auth.as_ref().is_some_and(|a| a.book.wire().sends_v2())
+    }
+
+    fn poll_signed(&mut self) -> Result<Option<(WireMsg, Option<crate::wire_auth::SignedFrame>)>, MeshError> {
         match self.listener.recv_bytes(zmq::DONTWAIT) {
             // Authenticate before delivering (S4): a frame with a forged `from`,
             // a tampered body, or an unknown sender surfaces as MeshError::Auth

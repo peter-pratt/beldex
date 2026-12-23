@@ -3386,6 +3386,22 @@ namespace {
     return res;
   }
 
+  BRIDGE_SLASH::response wallet_rpc_server::invoke(BRIDGE_SLASH::request&& req)
+  {
+    require_open();
+    BRIDGE_SLASH::response res{};
+
+    tools::wallet2::bridge_slash_result built = m_wallet->create_bridge_slash_tx(req.slash_hex, req.priority);
+    if (!built.success)
+      throw wallet_rpc_error{error_code::TX_NOT_POSSIBLE, built.msg};
+
+    std::vector<tools::wallet2::pending_tx> ptx_vector = {built.ptx};
+    fill_response(ptx_vector, req.get_tx_key, res.tx_key, res.amount, res.amounts_by_dest, res.fee, res.multisig_txset, res.unsigned_txset, req.do_not_relay, false /*flash*/,
+          res.tx_hash, req.get_tx_hex, res.tx_blob, req.get_tx_metadata, res.tx_metadata, res.spent_key_images);
+
+    return res;
+  }
+
   CAN_REQUEST_STAKE_UNLOCK::response wallet_rpc_server::invoke(CAN_REQUEST_STAKE_UNLOCK::request&& req)
   {
     require_open();

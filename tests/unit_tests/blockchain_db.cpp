@@ -41,6 +41,7 @@
 #include "cryptonote_basic/cryptonote_format_utils.h"
 #include "common/fs.h"
 #include "common/hex.h"
+#include "common/pruning.h"
 
 #include "random_path.h"
 
@@ -409,6 +410,92 @@ TYPED_TEST(BlockchainDBTest, PoppingAGatewayDepositKeepsTheOutputIndex)
   db_rtxn_guard rguard(this->m_db);
   ASSERT_EQ(this->m_db->get_num_outputs(0), 2u);
   EXPECT_EQ(this->m_db->get_output_key(0, 1).pubkey, k2);
+}
+
+// The per-block RCT output count feeds the output distribution wallets pick decoys from. A
+// gateway output is never indexed, so counting it would put outputs that do not exist into the
+// distribution, and a wallet could pick an index no output has and fail to build a transaction.
+TYPED_TEST(BlockchainDBTest, GatewayOutputsAreNotCountedAsRctOutputs)
+{
+  fs::path tempPath = random_tmp_file();
+  std::string dirPath = tempPath.string();
+  this->set_prefix(dirPath);
+  ASSERT_NO_THROW(this->m_db->open(dirPath, cryptonote::FAKECHAIN));
+  this->get_filenames();
+
+  crypto::public_key k0, k1, gw;
+  crypto::secret_key sk;
+  crypto::generate_keys(k0, sk); crypto::generate_keys(k1, sk); crypto::generate_keys(gw, sk);
+  const auto b0 = block_with_gateway_output(crypto::null_hash, 0, k0, gw);
+  const auto b1 = block_with_gateway_output(cryptonote::get_block_hash(b0), 1, k1, gw);
+  {
+    db_wtxn_guard guard(this->m_db);
+    ASSERT_NO_THROW(this->m_db->add_block(std::make_pair(b0, cryptonote::block_to_blob(b0)), 100, 100, 1, 1, {}));
+    ASSERT_NO_THROW(this->m_db->add_block(std::make_pair(b1, cryptonote::block_to_blob(b1)), 100, 100, 1, 1, {}));
+  }
+  db_rtxn_guard guard(this->m_db);
+  // Each block has one spendable output and one gateway output: one RCT output each.
+  const auto cumulative = this->m_db->get_block_cumulative_rct_outputs({0, 1});
+  ASSERT_EQ(cumulative.size(), 2u);
+  EXPECT_EQ(cumulative[0], 1u);
+  EXPECT_EQ(cumulative[1], 2u);
+  EXPECT_EQ(this->m_db->get_num_outputs(0), cumulative[1]) << "the distribution must count exactly the indexed outputs";
+}
+
+// Guide known limit 1 (R10a on a pruned node): a pruned node drops the prunable half of an old
+// transaction it does not keep. Reading a deposit with get_tx then reports "not found", and the R10a
+// check would refuse a slash every full node accepts (a chain split). The outputs are in the pruned
+// half, so get_pruned_tx (what resolve_bridge_deposit uses) finds the deposit on both kinds of node.
+TYPED_TEST(BlockchainDBTest, APrunedNodeStillReadsAnOldGatewayDeposit)
+{
+  fs::path tempPath = random_tmp_file();
+  std::string dirPath = tempPath.string();
+  this->set_prefix(dirPath);
+  ASSERT_NO_THROW(this->m_db->open(dirPath, cryptonote::FAKECHAIN));
+  this->get_filenames();
+
+  crypto::public_key gw, k;
+  crypto::secret_key sk;
+  crypto::generate_keys(gw, sk);
+  // Block 0 is in pruning stripe 1; a node with stripe 2 drops its prunable data once the chain is
+  // more than PRUNING_TIP_BLOCKS past it.
+  const uint64_t n_blocks = PRUNING_TIP_BLOCKS + 2;
+  crypto::hash prev = crypto::null_hash, deposit{};
+  for (uint64_t h = 0; h < n_blocks; )
+  {
+    db_wtxn_guard guard(this->m_db);
+    for (uint64_t end = std::min(n_blocks, h + 500); h < end; ++h)
+    {
+      crypto::generate_keys(k, sk);
+      const auto b = block_with_gateway_output(prev, h, k, gw);
+      if (h == 0)
+        deposit = cryptonote::get_transaction_hash(b.miner_tx);
+      ASSERT_NO_THROW(this->m_db->add_block(std::make_pair(b, cryptonote::block_to_blob(b)), 100, 100, 1, 1, {}));
+      prev = cryptonote::get_block_hash(b);
+    }
+  }
+  const uint32_t seed = tools::make_pruning_seed(2, PRUNING_LOG_STRIPES);
+  ASSERT_FALSE(tools::has_unpruned_block(0, n_blocks, seed)) << "block 0 must be one this node prunes";
+
+  cryptonote::transaction tx;
+  {
+    db_rtxn_guard guard(this->m_db);
+    ASSERT_TRUE(this->m_db->get_tx(deposit, tx)) << "a full node finds the deposit";
+  }
+  ASSERT_TRUE(this->m_db->prune_blockchain(seed));
+
+  db_rtxn_guard guard(this->m_db);
+  EXPECT_FALSE(this->m_db->get_tx(deposit, tx)) << "a pruned node cannot read the whole transaction";
+  const auto heights = this->m_db->get_tx_block_heights({deposit});
+  ASSERT_EQ(heights.size(), 1u);
+  EXPECT_EQ(heights[0], 0u);
+  cryptonote::transaction pruned;
+  ASSERT_TRUE(this->m_db->get_pruned_tx(deposit, pruned)) << "but it still holds the outputs";
+  ASSERT_EQ(pruned.vout.size(), 2u);
+  const auto* g = std::get_if<cryptonote::tx_out_gateway>(&pruned.vout[1].target);
+  ASSERT_NE(g, nullptr);
+  EXPECT_EQ(g->gateway_addr, gw);
+  EXPECT_EQ(g->amount, 500u);
 }
 
 // Permanent gateway release-ref index (HF23): never pruned, exact add/remove inverses,

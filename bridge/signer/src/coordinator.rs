@@ -23,11 +23,16 @@
 //! unchanged (S4 authentication happens *below* this layer, in `wire_auth`/`omq_mesh`).
 
 use crate::committee::CommitteeView;
-use crate::orchestrator::{Duty, DutyKey, DutyKind, ExecOutcome, Orchestrator};
+use crate::detect::{Conflict, Detector};
+use crate::instance::{heartbeat_session, InstanceWatch, HEARTBEAT_EVERY_SECS};
+use crate::orchestrator::{Duty, DutyKey, DutyKind, DutyStatus, ExecOutcome, Orchestrator};
+use crate::protection::{may_send, Guard, Kind, MemoryRecord, Protection, Slot};
 use crate::session::{NackReason, Session, Stage};
 use crate::transport::Leg;
 use crate::wire::{apply, SessionMsg, SessionTransport, WireMsg};
-use std::collections::BTreeMap;
+use crate::wire_auth::SignedFrame;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 // ============================================================================
 // session_key — the deterministic coordination handle (§3)
@@ -196,6 +201,74 @@ struct LiveSession {
     ticks_in_stage: u32,
     last_stage: Stage,
     last_attempt: u32,
+    /// The leader's signed `Propose` this node judged in the current attempt (wire v2), to
+    /// forward when an approval names another proposal or the policy rejects it.
+    proposal_frame: Option<SignedFrame>,
+    /// Named approvals that arrived before this node judged the current attempt's proposal;
+    /// checked against it once it has (first per sender).
+    early_acks: BTreeMap<u16, (WireMsg, Option<SignedFrame>)>,
+    /// A signing round was started in the current attempt (never a second one: the drivers'
+    /// own records would refuse it, and its peers have moved on).
+    sign_tried: bool,
+    /// Every proposal this node approved for this duty, in any attempt (guide section 8: an
+    /// aggregate from another attempt completes the duty only over one of these).
+    approved: Vec<Vec<u8>>,
+}
+
+impl LiveSession {
+    fn new(duty: Duty, session: Session, approved: Vec<Vec<u8>>) -> LiveSession {
+        let stage = session.stage();
+        let attempt = session.attempt();
+        LiveSession {
+            duty,
+            session,
+            proposal: None,
+            acked: false,
+            nacked: false,
+            signature: None,
+            dist_acked: false,
+            ticks_in_stage: 0,
+            last_stage: stage,
+            last_attempt: attempt,
+            proposal_frame: None,
+            early_acks: BTreeMap::new(),
+            sign_tried: false,
+            approved,
+        }
+    }
+
+    fn approve(&mut self, proposal: &[u8]) {
+        if !self.approved.iter().any(|p| p == proposal) {
+            self.approved.push(proposal.to_vec());
+        }
+    }
+}
+
+/// A member's signed approval of a mint proposal this node's own policy rejected (R10a): the
+/// leader's signed proposal and the approval naming it. Drained by the serve loop, which
+/// excludes the approver and, if the policy allows, reports it (check 9, kind 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MintApproval {
+    pub approver: u16,
+    pub proposal: SignedFrame,
+    pub approval: SignedFrame,
+}
+
+/// How far ahead of its own attempt a member follows a `Propose` (guide section 8).
+pub const MAX_ATTEMPT_CATCH_UP: u32 = 16;
+
+/// Frames forwarded already (their hashes), remembered up to this many.
+const MAX_FORWARDED: usize = 65536;
+/// Accusations waiting for the collector, and rejected mints remembered, at most.
+const MAX_INBOX: usize = 1024;
+/// Duties whose next attempt is remembered, at most.
+const MAX_FLOORS: usize = 65536;
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// What one [`Coordinator::step`] did (for the serve heartbeat + tests).
@@ -269,6 +342,48 @@ where
     pub hold: Option<String>,
     /// When new sessions may open (see [`OpenGate`]). `None` opens them on any step.
     pub open_gate: Option<OpenGate>,
+    /// Why this node stopped signing, if it did (guide 7.5): proof that it signed two versions
+    /// of one message, a heartbeat of another process on its seat, or its bond forfeited on
+    /// chain. Unlike `hold` it lasts until the process restarts, covers takeovers too, and the
+    /// protection record refuses every claim from then on. Set with [`Self::stop_signing`].
+    pub stop: Option<String>,
+    /// Record before send (guide 7.1): proposals and approvals are claimed here first. Shared
+    /// with the signing drivers, so stopping it silences them too.
+    pub protection: Arc<Guard>,
+    /// Second signed versions of a once-only message, proven to this node. Fed by every
+    /// signed message received, forwarded ones included.
+    detector: Detector,
+    /// Proven conflicts for the serve loop to save and report (drained there).
+    pub conflicts: Vec<Conflict>,
+    /// Members proven faulty or slashed: excluded from every session, new ones included.
+    pub faulty: BTreeSet<u16>,
+    /// Hashes of frames already forwarded, oldest first (each is forwarded once).
+    forwarded: BTreeSet<[u8; 32]>,
+    forwarded_order: VecDeque<[u8; 32]>,
+    /// The duplicate-instance watch (guide 7.3), if this node runs one. Heartbeats are sent
+    /// every [`HEARTBEAT_EVERY_SECS`] while the mesh sends wire v2.
+    pub instance: Option<InstanceWatch>,
+    next_heartbeat: u64,
+    /// No session opens, and nothing is proposed, approved or signed, before this time
+    /// (seconds on `clock`): the startup quiet period (guide 7.4).
+    pub quiet_until: Option<u64>,
+    /// Seconds, for the quiet period and the instance watch. Wall clock unless a test sets it.
+    pub clock: Box<dyn Fn() -> u64>,
+    /// Accusations (`SlashAccuseSig`) received: `(sender, body)`, drained by the collector.
+    pub accuse_inbox: Vec<(u16, Vec<u8>)>,
+    /// `(session, attempt)` → the hash and signed frame of a mint proposal this node rejected.
+    rejected_mints: BTreeMap<([u8; 32], u32), ([u8; 32], SignedFrame)>,
+    mint_approvals_seen: BTreeSet<(u16, [u8; 32])>,
+    /// Approvals of a rejected mint (R10a), drained by the serve loop.
+    pub mint_approvals: Vec<MintApproval>,
+    /// The first attempt a reopened session may use (guide section 8): one past the last
+    /// attempt of a session removed before its duty was done. Never reuses an attempt.
+    attempt_floor: BTreeMap<[u8; 32], u32>,
+    /// What this node approved in a session it removed, carried into the reopened one.
+    approved_before: BTreeMap<[u8; 32], Vec<Vec<u8>>>,
+    /// Test builds only (`replay-heartbeat`, fault.rs).
+    #[cfg(feature = "fault-injection")]
+    replayer: crate::fault::Replayer,
 }
 
 /// Holds new sessions back until the chain crosses a block boundary every node shares.
@@ -408,12 +523,211 @@ where
             resend: Vec::new(),
             hold: None,
             open_gate: None,
+            stop: None,
+            protection: Guard::new(Box::new(MemoryRecord::new())),
+            detector: Detector::new(),
+            conflicts: Vec::new(),
+            faulty: BTreeSet::new(),
+            forwarded: BTreeSet::new(),
+            forwarded_order: VecDeque::new(),
+            instance: None,
+            next_heartbeat: 0,
+            quiet_until: None,
+            clock: Box::new(now_secs),
+            accuse_inbox: Vec::new(),
+            rejected_mints: BTreeMap::new(),
+            mint_approvals_seen: BTreeSet::new(),
+            mint_approvals: Vec::new(),
+            #[cfg(feature = "fault-injection")]
+            replayer: Default::default(),
+            attempt_floor: BTreeMap::new(),
+            approved_before: BTreeMap::new(),
         }
     }
 
     /// Number of live (in-flight) sessions.
     pub fn live_count(&self) -> usize {
         self.live.len()
+    }
+
+    /// In the startup quiet period.
+    pub fn quiet(&self) -> bool {
+        self.quiet_until.is_some_and(|t| (self.clock)() < t)
+    }
+
+    /// Stop signing until the process restarts (guide 7.5). Every claim in the protection
+    /// record is refused from now on, so no path that records before it sends can send.
+    pub fn stop_signing(&mut self, why: &str) {
+        if self.stop.is_none() {
+            eprintln!("  SIGNING STOPPED: {why}. This node proposes, approves and signs nothing until it is restarted.");
+            self.stop = Some(why.to_string());
+        }
+        self.protection.stop(why);
+    }
+
+    /// Proof that `c.accused` signed two versions of one once-only message (guide 7.8). Against
+    /// this node: stop signing. Otherwise exclude the member from every session (live and new),
+    /// show both messages to everyone, and keep the conflict for the serve loop. Happens in every
+    /// slashing mode: only reporting depends on the mode.
+    pub fn learn_conflict<T: SessionTransport>(&mut self, c: Conflict, net: &mut T) {
+        if c.accused == self.self_index {
+            self.stop_signing(&format!(
+                "this node's key signed two different versions of one message (check {})",
+                c.check
+            ));
+            return;
+        }
+        let leg = match c.leg {
+            Leg::Pevm => "Pevm",
+            Leg::Pgw => "Pgw",
+        };
+        eprintln!(
+            "  EQUIVOCATION: member {} signed two different {leg}-leg messages for one slot (check {})",
+            c.accused, c.check
+        );
+        self.exclude(c.accused, "proven to have signed two versions of one message");
+        self.forward(&c.first, net);
+        self.forward(&c.second, net);
+        self.conflicts.push(c);
+    }
+
+    /// Exclude a member proven faulty from every live session and every new one (guide 7.8),
+    /// without forwarding anything (a bad share, an approval of a rejected mint, a slashed seat).
+    pub fn exclude(&mut self, member: u16, why: &str) {
+        if member == self.self_index || usize::from(member) >= self.committee.members.len() {
+            return;
+        }
+        if self.faulty.insert(member) {
+            eprintln!("  excluding member {member} from every session: {why}");
+        }
+        for live in self.live.values_mut() {
+            live.session.exclude_running(usize::from(member));
+        }
+    }
+
+    /// Members whose bond is forfeited on chain: excluded; if this node is one, it stops.
+    pub fn exclude_slashed(&mut self, members: &[u16]) {
+        for &m in members {
+            if m == self.self_index {
+                self.stop_signing("this node's bridge bond is forfeited on chain");
+            } else if !self.faulty.contains(&m) {
+                self.exclude(m, "its bridge bond is forfeited on chain");
+            }
+        }
+    }
+
+    /// Send another member's signed frame to everyone, once (wire v2 only). It travels with the
+    /// inner message's session header and this node as sender; only the inner signature counts.
+    fn forward<T: SessionTransport>(&mut self, frame: &SignedFrame, net: &mut T) {
+        if !net.sends_v2() {
+            return;
+        }
+        let Some(inner) = frame.msg() else { return };
+        let bytes = frame.wire_bytes();
+        let h = sha256(&bytes);
+        if !self.forwarded.insert(h) {
+            return;
+        }
+        self.forwarded_order.push_back(h);
+        while self.forwarded_order.len() > MAX_FORWARDED {
+            if let Some(old) = self.forwarded_order.pop_front() {
+                self.forwarded.remove(&old);
+            }
+        }
+        let m = WireMsg { from: self.self_index, body: SessionMsg::Forward(bytes), ..inner };
+        crate::wire::note_send_failure("forward", net.broadcast(&m));
+    }
+
+    /// Broadcast this process's heartbeat when one is due (guide 7.3).
+    fn heartbeat<T: SessionTransport>(&mut self, net: &mut T) {
+        let Some(id) = self.instance.as_ref().map(InstanceWatch::own_id) else { return };
+        let now = (self.clock)();
+        if !net.sends_v2() || now < self.next_heartbeat {
+            return;
+        }
+        self.next_heartbeat = now + HEARTBEAT_EVERY_SECS;
+        let m = WireMsg {
+            leg: Leg::Pgw,
+            epoch: self.committee.epoch,
+            payload_hash: heartbeat_session(),
+            // Stamped with this clock: only a heartbeat sent since a process started proves
+            // another runs its seat (instance.rs).
+            attempt: crate::instance::heartbeat_stamp(now),
+            from: self.self_index,
+            body: SessionMsg::Probe(id),
+        };
+        crate::wire::note_send_failure("heartbeat", net.broadcast(&m));
+    }
+
+    /// Test builds only (`replay-heartbeat`): show every restarted member its earlier run's
+    /// heartbeat. Sent past `forward`, which sends a frame once.
+    #[cfg(feature = "fault-injection")]
+    fn replay_heartbeats<T: SessionTransport>(&mut self, now: u64, net: &mut T) {
+        if !crate::fault::process_plan().is_some_and(|p| p.replay_heartbeat) {
+            return;
+        }
+        for (member, f) in self.replayer.due(now) {
+            let Some(inner) = f.msg() else { continue };
+            eprintln!("FAULT INJECTION: replaying an old heartbeat of member {member} (stamp {})", inner.attempt);
+            let m = WireMsg { from: self.self_index, body: SessionMsg::Forward(f.wire_bytes()), ..inner };
+            crate::wire::note_send_failure("replayed heartbeat", net.broadcast(&m));
+        }
+    }
+
+    /// A signed message received, directly or forwarded: anything it proves is learnt.
+    fn observe_signed<T: SessionTransport>(&mut self, msg: &WireMsg, frame: &SignedFrame, net: &mut T) {
+        if let Some(c) = self.detector.observe(msg, frame) {
+            self.learn_conflict(c, net);
+        }
+    }
+
+    /// A conflict a signing or key-generation driver proved on its own mesh (R2, R7). Both
+    /// frames go through this node's detector, so a conflict learnt again (from a peer's
+    /// forward, or a second run) is acted on once.
+    pub fn learn_from_driver<T: SessionTransport>(&mut self, c: Conflict, net: &mut T) {
+        for f in [&c.first, &c.second] {
+            if let Some(m) = f.msg() {
+                self.observe_signed(&m, f, net);
+            }
+        }
+    }
+
+    /// A `Forward`: check the inner frame's own signature (strict v2), then use it as evidence
+    /// only; it is never dispatched.
+    fn on_forward<T: SessionTransport>(&mut self, inner: &[u8], net: &mut T) {
+        let Some((msg, frame)) = net.verify_forwarded(inner) else { return };
+        if let SessionMsg::Probe(id) = msg.body {
+            let now = (self.clock)();
+            let another = self.instance.as_ref().is_some_and(|w| {
+                msg.payload_hash == heartbeat_session()
+                    && w.proves_another_process(self.self_index, msg.from, id, msg.attempt, now)
+            });
+            // Test builds only: the drill sees the replay arrive, not just nothing happen.
+            #[cfg(feature = "fault-injection")]
+            if !another && msg.from == self.self_index && self.instance.as_ref().is_some_and(|w| w.own_id() != id) {
+                eprintln!("  drill: an old heartbeat of this seat was shown to it (stamp {}, now {now}): not proof", msg.attempt);
+            }
+            if another {
+                self.stop_signing("another process is running this seat (its signed heartbeat was shown to this node)");
+            }
+            return;
+        }
+        self.observe_signed(&msg, &frame, net);
+    }
+
+    /// A heartbeat: on alternation, show both signed heartbeats to everyone.
+    fn on_probe<T: SessionTransport>(&mut self, msg: &WireMsg, id: [u8; 16], frame: Option<SignedFrame>, net: &mut T) {
+        if msg.payload_hash != heartbeat_session() {
+            return;
+        }
+        let now = (self.clock)();
+        #[cfg(feature = "fault-injection")]
+        self.replayer.note(msg.from, id, frame.as_ref());
+        let Some(pair) = self.instance.as_mut().and_then(|w| w.observe(msg.from, id, frame, now)) else { return };
+        eprintln!("  member {} runs two processes: showing both heartbeats to everyone", msg.from);
+        for f in &pair {
+            self.forward(f, net);
+        }
     }
 
     /// One coordination step. Call once per serve tick, after the orchestrator ingested the
@@ -431,6 +745,13 @@ where
     ) -> StepReport {
         let mut report = StepReport::default();
         self.steps += 1;
+        let now = (self.clock)();
+        if let Some(w) = self.instance.as_mut() {
+            w.mark_started(now);
+        }
+        self.heartbeat(net);
+        #[cfg(feature = "fault-injection")]
+        self.replay_heartbeats(now, net);
         self.open_ready(orch, &mut report);
         self.pump_inbox(net, &mut report);
         self.resend_undelivered(net);
@@ -479,20 +800,47 @@ where
     /// Route every queued inbound message into its session. Messages for a session this node
     /// has not opened (duty not yet observed locally) are dropped — the leader re-`Propose`s
     /// every tick while in Consensus, so laggards converge as soon as their watcher catches up.
+    ///
+    /// Every signed (wire v2) message is shown to the detector first, whatever happens to it
+    /// next, so a second version of a once-only message is caught even when it is stale, out
+    /// of stage, or for a session this node never opened.
     fn pump_inbox<T: SessionTransport>(&mut self, net: &mut T, report: &mut StepReport) {
-        while let Ok(Some(msg)) = net.poll() {
-            // Not session traffic — set aside for the rotation-ack collector before the
-            // unopened-session drop below would discard it.
-            if let SessionMsg::RotationAckSig(body) = &msg.body {
-                self.rotation_ack_inbox.push((msg.payload_hash, body.clone()));
-                continue;
+        while let Ok(Some((msg, frame))) = net.poll_signed() {
+            if let Some(f) = &frame {
+                self.observe_signed(&msg, f, net);
             }
-            if msg.body == SessionMsg::Ready {
-                let word = ReadyWord { session: msg.payload_hash, attempt: msg.attempt, step: self.steps };
-                self.ready.insert(msg.from, word);
-                continue;
+            match &msg.body {
+                // Evidence only: never dispatched.
+                SessionMsg::Forward(inner) => {
+                    self.on_forward(inner, net);
+                    continue;
+                }
+                SessionMsg::Probe(id) => {
+                    self.on_probe(&msg, *id, frame, net);
+                    continue;
+                }
+                SessionMsg::ProbeAnswer { .. } => continue,
+                // Not session traffic: set aside for their collectors before the
+                // unopened-session drop below would discard them.
+                SessionMsg::SlashAccuseSig(body) => {
+                    if self.accuse_inbox.len() < MAX_INBOX {
+                        self.accuse_inbox.push((msg.from, body.clone()));
+                    }
+                    continue;
+                }
+                SessionMsg::RotationAckSig(body) => {
+                    self.rotation_ack_inbox.push((msg.payload_hash, body.clone()));
+                    continue;
+                }
+                SessionMsg::Ready => {
+                    let word = ReadyWord { session: msg.payload_hash, attempt: msg.attempt, step: self.steps };
+                    self.ready.insert(msg.from, word);
+                    continue;
+                }
+                _ => {}
             }
-            let Some(live) = self.live.get_mut(&msg.payload_hash) else {
+            let sk = msg.payload_hash;
+            let Some(live) = self.live.get_mut(&sk) else {
                 continue; // unopened session — benign drop (see doc above)
             };
             // Sync per-attempt local state BEFORE handling the message: the engine may have
@@ -502,59 +850,78 @@ where
             // sync alone had exactly that bug: pump ACKed the new leader's Propose, then
             // drive reset `acked`, and the node finished the round unable to complete).
             Self::sync_attempt(live);
-            // A Propose is the one message the raw dispatcher does not act on: the ACK/NACK
-            // decision belongs to the policy (C.5), i.e. here.
-            if let SessionMsg::Propose(proposal) = &msg.body {
-                Self::on_propose(
-                    &mut self.policy,
-                    self.self_index,
-                    live,
-                    &msg,
-                    proposal,
-                    net,
-                    &mut self.resend,
-                    report,
-                );
-                continue;
-            }
-            // A distributed aggregate lets members outside the signing set complete too, but
-            // only once it verifies against the proposal this node accepted itself. Never
-            // handed to the raw dispatcher: unverified bytes must not advance the session.
-            if let SessionMsg::Signature(bytes) = &msg.body {
-                if live.signature.is_none()
-                    && live.acked
-                    && !live.nacked
-                    && msg.attempt == live.session.attempt()
-                    && usize::from(msg.from) < self.committee.members.len()
-                {
-                    if let Some(proposal) = &live.proposal {
-                        let message = self.policy.signing_message(&live.duty, proposal);
-                        if (self.verify)(live.duty.leg(), &message, bytes) {
-                            live.signature = Some(bytes.clone());
-                            let _ = live.session.signature_ready(bytes.clone());
-                        }
-                    }
+            match &msg.body {
+                // The ACK/NACK decision belongs to the policy (C.5), i.e. here.
+                SessionMsg::Propose(proposal) => {
+                    let proposal = proposal.clone();
+                    self.on_propose(sk, &msg, frame, &proposal, net, report);
                 }
-                continue;
+                // Counted only if it names the proposal this node holds.
+                SessionMsg::AckFor(hash) => {
+                    let hash = *hash;
+                    self.on_ack_for(sk, &msg, frame, hash, net);
+                }
+                // Never handed to the raw dispatcher: unverified bytes must not advance the
+                // session.
+                SessionMsg::Signature(bytes) => {
+                    let bytes = bytes.clone();
+                    self.on_signature(sk, &msg, &bytes);
+                }
+                // Everything else feeds the engine; stale/out-of-stage messages drop benignly.
+                _ => {
+                    let _ = apply(&mut live.session, &msg);
+                }
             }
-            // Everything else feeds the engine; stale/out-of-stage messages drop benignly.
-            let _ = apply(&mut live.session, &msg);
         }
     }
 
     /// Handle a leader `Propose`: verify against local observation, then broadcast + self-apply
     /// ACK or NACK exactly once per attempt.
-    #[allow(clippy::too_many_arguments)]
+    ///
+    /// An approval is claimed in the protection record before it is sent (no record, no send),
+    /// and names the proposal (`AckFor`) when the mesh sends wire v2. A proposal the policy
+    /// rejects is shown to everyone (R8: a leader that sent another version to the others is
+    /// proven by it; an honest proposal is two copies of one message and proves nothing), and
+    /// a rejected mint is kept so approvals of it can be shown to the chain (R10a).
     fn on_propose<T: SessionTransport>(
-        policy: &mut P,
-        self_index: u16,
-        live: &mut LiveSession,
+        &mut self,
+        sk: [u8; 32],
         msg: &WireMsg,
+        frame: Option<SignedFrame>,
         proposal: &[u8],
         net: &mut T,
-        resend: &mut Vec<Resend>,
         report: &mut StepReport,
     ) {
+        if self.stop.is_some() || self.quiet() {
+            return;
+        }
+        let v2 = net.sends_v2();
+        let me = self.self_index;
+        let open_gate = self.open_gate;
+        let Some(live) = self.live.get_mut(&sk) else { return };
+        // Catch-up (guide section 8): the leader of a later attempt, not too far ahead, is
+        // followed there. A member that missed an exclusion or a timeout the others saw would
+        // otherwise sit in an attempt nobody runs. Only a member that has not approved anything
+        // in its attempt: one that did may be in the signer set its peers derived, and they
+        // may be waiting for it in that attempt's round.
+        //
+        // Not under the open gate, which already brings members out of step back together at
+        // each boundary: with both, sessions reached Sign at more scattered moments, a member
+        // re-named its next round after its signers had started the one it named before, and
+        // rounds failed (`members_out_of_step_meet_at_the_next_boundary_however_slow_a_step_is`,
+        // "duties seen apart", seed 28). A member that missed an exclusion there waits for the
+        // next boundary instead.
+        let current = live.session.attempt();
+        if open_gate.is_none()
+            && live.session.stage() == Stage::Consensus
+            && !live.acked
+            && msg.attempt > current
+            && msg.attempt - current <= MAX_ATTEMPT_CATCH_UP
+            && live.signature.is_none()
+            && Self::catch_up(&mut live.session, msg.attempt, usize::from(msg.from))
+        {
+            Self::sync_attempt(live);
+        }
         if live.session.stage() != Stage::Consensus
             || msg.attempt != live.session.attempt()
             || live.acked
@@ -563,33 +930,176 @@ where
             return; // wrong stage / stale attempt / already answered
         }
         // Only the current deterministic leader's proposal is considered.
-        if msg.from as usize != live.session.leader() {
+        if usize::from(msg.from) != live.session.leader() {
             return;
         }
-        match policy.verify(&live.duty, proposal) {
+        let hash = sha256(proposal);
+        let attempt = live.session.attempt();
+        let mut show = None;
+        match self.policy.verify(&live.duty, proposal) {
             ProposalVerdict::Accept => {
+                let slot = Slot::new(live.duty.leg(), sk, attempt, Kind::Approve);
+                if !may_send(&*self.protection, &slot, &hash, "approval") {
+                    return; // silent: no record, no send
+                }
                 live.proposal = Some(proposal.to_vec());
+                live.proposal_frame = frame;
                 live.acked = true;
-                let m = Self::msg_for(&live.session, self_index, SessionMsg::Ack);
-                send_once(resend, net, msg.payload_hash, "ACK", &m);
+                live.approve(proposal);
+                let body = if v2 { SessionMsg::AckFor(hash) } else { SessionMsg::Ack };
+                let m = Self::msg_for(&live.session, me, body);
+                send_once(&mut self.resend, net, sk, "ACK", &m);
                 let _ = apply(&mut live.session, &m); // count own ACK locally
                 report.acked += 1;
             }
             ProposalVerdict::Reject(reason) => {
                 live.nacked = true;
-                let m = Self::msg_for(&live.session, self_index, SessionMsg::Nack(reason));
-                send_once(resend, net, msg.payload_hash, "NACK", &m);
+                let m = Self::msg_for(&live.session, me, SessionMsg::Nack(reason));
+                send_once(&mut self.resend, net, sk, "NACK", &m);
                 let _ = apply(&mut live.session, &m);
                 report.nacked += 1;
+                if let Some(f) = frame {
+                    if matches!(live.duty, Duty::Mint(_)) && self.rejected_mints.len() < MAX_INBOX {
+                        self.rejected_mints.entry((sk, attempt)).or_insert((hash, f.clone()));
+                    }
+                    live.proposal_frame = Some(f.clone());
+                    show = Some(f);
+                }
             }
             // Silent: re-verified on the leader's next re-Propose (see the enum doc).
-            ProposalVerdict::Abstain => {}
+            ProposalVerdict::Abstain => return,
+        }
+        let early = std::mem::take(&mut live.early_acks);
+        if let Some(f) = show {
+            self.forward(&f, net);
+        }
+        // Approvals that came before the proposal are judged against it now.
+        for (_, (m, f)) in early {
+            if let SessionMsg::AckFor(h) = m.body {
+                self.on_ack_for(sk, &m, f, h, net);
+            }
+        }
+    }
+
+    /// Follow the leader of a later attempt. First as the timeouts this node has not had yet
+    /// would have taken it there, each blaming its attempt's leader as its peers' timeouts did,
+    /// so its exclusions, and so its signer sets, stay the same as theirs; failing that, with
+    /// no blame, as after an exclusion. Taken only if `leader` leads `attempt` that way.
+    fn catch_up(session: &mut Session, attempt: u32, leader: usize) -> bool {
+        let mut timed_out = session.clone();
+        while timed_out.attempt() < attempt && !timed_out.stage().is_terminal() {
+            if timed_out.on_timeout().is_err() {
+                break;
+            }
+        }
+        if timed_out.attempt() == attempt && !timed_out.stage().is_terminal() && timed_out.leader() == leader {
+            *session = timed_out;
+            return true;
+        }
+        session.leader_for(attempt) == Some(leader) && session.advance_to(attempt)
+    }
+
+    /// A named approval (guide 7.8 step 4). Counted only if it names the proposal this node
+    /// holds for the attempt. One naming another proposal is not counted: the leader's proposal
+    /// and the approval are shown to everyone, so members holding the approver's other approval
+    /// (R9), or the leader's other proposal (R8), have proof. An approval of a mint this node
+    /// rejected is kept for R10a.
+    fn on_ack_for<T: SessionTransport>(
+        &mut self,
+        sk: [u8; 32],
+        msg: &WireMsg,
+        frame: Option<SignedFrame>,
+        hash: [u8; 32],
+        net: &mut T,
+    ) {
+        let Some(live) = self.live.get_mut(&sk) else { return };
+        if msg.attempt != live.session.attempt() {
+            return; // another attempt's: the dispatcher would drop it too
+        }
+        if let (Some((rejected, proposal)), Some(approval)) = (self.rejected_mints.get(&(sk, msg.attempt)), &frame) {
+            if *rejected == hash && self.mint_approvals_seen.insert((msg.from, hash)) {
+                eprintln!("  member {} approved a mint proposal this node rejected", msg.from);
+                self.mint_approvals.push(MintApproval {
+                    approver: msg.from,
+                    proposal: proposal.clone(),
+                    approval: approval.clone(),
+                });
+            }
+        }
+        let mut show = Vec::new();
+        match &live.proposal {
+            Some(p) if sha256(p) == hash => {
+                let _ = apply(&mut live.session, msg);
+            }
+            Some(_) => {
+                eprintln!(
+                    "  member {} approved another proposal than the one this node holds for attempt {}: not counted",
+                    msg.from, msg.attempt
+                );
+                show.extend(live.proposal_frame.clone());
+                show.extend(frame);
+            }
+            // A member that rejected the proposal never signs; the count only keeps its
+            // session in step with the others'.
+            None if live.nacked => {
+                let _ = apply(&mut live.session, msg);
+            }
+            None => {
+                live.early_acks.entry(msg.from).or_insert((msg.clone(), frame));
+            }
+        }
+        for f in show {
+            self.forward(&f, net);
+        }
+    }
+
+    /// A distributed aggregate lets members outside the signing set complete too, but only
+    /// once it verifies against a proposal this node accepted itself: the one of this attempt,
+    /// or (guide section 8) one it approved in an earlier attempt of this duty.
+    fn on_signature(&mut self, sk: [u8; 32], msg: &WireMsg, bytes: &[u8]) {
+        if usize::from(msg.from) >= self.committee.members.len() {
+            return;
+        }
+        let Some(live) = self.live.get_mut(&sk) else { return };
+        if live.signature.is_some() {
+            return;
+        }
+        let leg = live.duty.leg();
+        if msg.attempt == live.session.attempt() && live.acked && !live.nacked {
+            if let Some(proposal) = &live.proposal {
+                let message = self.policy.signing_message(&live.duty, proposal);
+                if (self.verify)(leg, &message, bytes) {
+                    live.signature = Some(bytes.to_vec());
+                    let _ = live.session.signature_ready(bytes.to_vec());
+                }
+            }
+            return;
+        }
+        let policy = &self.policy;
+        let verify = &self.verify;
+        let duty = &live.duty;
+        let found = live
+            .approved
+            .iter()
+            .find(|p| verify(leg, &policy.signing_message(duty, p), bytes))
+            .cloned();
+        if let Some(proposal) = found {
+            live.proposal = Some(proposal);
+            live.acked = true;
+            live.nacked = false;
+            live.signature = Some(bytes.to_vec());
+            let _ = live.session.signature_ready(bytes.to_vec());
         }
     }
 
     // ---- 2) open sessions for ready duties ---------------------------------
 
     fn open_ready(&mut self, orch: &mut Orchestrator, report: &mut StepReport) {
+        // A stopped node takes on nothing, takeovers included; in the quiet period nothing
+        // opens either (guide 7.4, 7.5).
+        if self.stop.is_some() || self.quiet() {
+            return;
+        }
         let mut first_attempt = 0;
         if let Some(g) = self.open_gate.as_mut() {
             // A member that has just said it runs a round next may not leave it yet.
@@ -602,11 +1112,13 @@ where
             g.crossed();
             first_attempt = g.first_attempt(self.committee.size());
             // What is still unsigned starts over with everyone else (see [`OpenGate`]).
-            self.live.retain(|_, l| {
+            let (floor, before) = (&mut self.attempt_floor, &mut self.approved_before);
+            self.live.retain(|sk, l| {
                 let keep = l.signature.is_some();
                 if !keep {
                     orch.requeue(&l.duty.key());
                     report.requeued += 1;
+                    Self::note_removed(floor, before, *sk, l, false);
                 }
                 keep
             });
@@ -637,7 +1149,7 @@ where
             }
             // payload is filled by the leader at propose time; the engine only needs the
             // coordination key (payload_hash = sk) to agree on identity + leader.
-            let Ok(session) = Session::start_at(
+            let Ok(mut session) = Session::start_at(
                 &self.committee,
                 duty.leg(),
                 Vec::new(),
@@ -647,24 +1159,21 @@ where
             ) else {
                 continue; // below threshold — leave Pending, retry next epoch/committee
             };
+            // A reopened duty never reuses an attempt (guide section 8): the members that took
+            // part in it recorded what they sent in it, and would refuse to send again.
+            if let Some(&floor) = self.attempt_floor.get(&sk) {
+                session.advance_to(floor);
+            }
+            // Every new session leaves out the members proven faulty.
+            for &m in &self.faulty {
+                session.exclude(usize::from(m));
+            }
+            if session.stage().is_terminal() {
+                continue; // too few members left: stays Pending
+            }
             orch.mark_in_flight(&key);
-            let stage = session.stage();
-            let attempt = session.attempt();
-            self.live.insert(
-                sk,
-                LiveSession {
-                    duty,
-                    session,
-                    proposal: None,
-                    acked: false,
-                    nacked: false,
-                    signature: None,
-                    dist_acked: false,
-                    ticks_in_stage: 0,
-                    last_stage: stage,
-                    last_attempt: attempt,
-                },
-            );
+            let approved = self.approved_before.remove(&sk).unwrap_or_default();
+            self.live.insert(sk, LiveSession::new(duty, session, approved));
             report.opened += 1;
         }
     }
@@ -682,6 +1191,12 @@ where
         net: &mut T,
         report: &mut StepReport,
     ) {
+        // A stopped node proposes, approves, signs and announces nothing more.
+        if self.stop.is_some() {
+            return;
+        }
+        let quiet = self.quiet();
+        let v2 = net.sends_v2();
         let mut finished: Vec<[u8; 32]> = Vec::new();
         // A round blocks this node until it ends, so it must not start one whose other signers
         // are about to start another: each would wait at its own barrier for members blocked
@@ -701,6 +1216,8 @@ where
                 l.session.stage() == Stage::Sign
                     && l.signature.is_none()
                     && l.acked
+                    && !l.sign_tried
+                    && !quiet
                     && (!hold || matches!(l.duty, Duty::Takeover(_)))
             })
             .filter_map(|(sk, l)| {
@@ -769,35 +1286,61 @@ where
                         finished.push(*sk);
                         continue;
                     }
-                    if live.session.is_leader() && !live.nacked {
+                    if live.session.is_leader() && !live.nacked && !quiet {
                         // Build once per attempt; re-broadcast every tick so laggards converge.
+                        // The proposal is recorded before it is first sent, and a leader that
+                        // recorded one for this attempt (before a restart, say) sends that one
+                        // again: one proposal per attempt, ever (R8).
                         if live.proposal.is_none() {
-                            match self.policy.build(&live.duty) {
-                                Ok(p) => live.proposal = Some(p),
-                                Err(BuildError::Unactionable(_)) => {
-                                    orch.mark_done(&live.duty.key());
-                                    finished.push(*sk);
-                                    report.abandoned += 1;
-                                    continue;
-                                }
-                                Err(BuildError::Transient(_)) => {} // timeout path handles it
+                            let slot = Slot::new(live.duty.leg(), *sk, live.session.attempt(), Kind::Propose);
+                            match self.protection.recorded(&slot) {
+                                Ok(Some(recorded)) => live.proposal = Some(recorded),
+                                Ok(None) => match self.policy.build(&live.duty) {
+                                    Ok(p) => match self.protection.claim(&slot, &p) {
+                                        Ok(c) if c.may_send() => live.proposal = Some(p),
+                                        Ok(crate::protection::Claim::Conflict { recorded }) => {
+                                            live.proposal = Some(recorded)
+                                        }
+                                        Ok(_) => {}
+                                        Err(e) => eprintln!(
+                                            "  not proposing in attempt {}: the protection record refused: {}",
+                                            live.session.attempt(),
+                                            e.0
+                                        ),
+                                    },
+                                    Err(BuildError::Unactionable(_)) => {
+                                        orch.mark_done(&live.duty.key());
+                                        finished.push(*sk);
+                                        report.abandoned += 1;
+                                        continue;
+                                    }
+                                    Err(BuildError::Transient(_)) => {} // timeout path handles it
+                                },
+                                Err(e) => eprintln!(
+                                    "  not proposing in attempt {}: the protection record cannot be read: {}",
+                                    live.session.attempt(),
+                                    e.0
+                                ),
                             }
                         }
                         if let Some(p) = live.proposal.clone() {
                             let m = Self::msg_for(
                                 &live.session,
                                 self.self_index,
-                                SessionMsg::Propose(p),
+                                SessionMsg::Propose(p.clone()),
                             );
                             // Re-broadcast every tick while in Consensus, so a lost copy
                             // is replaced by the next one.
                             crate::wire::note_send_failure("session propose", net.broadcast(&m));
                             report.proposed += 1;
-                            if !live.acked {
+                            let hash = sha256(&p);
+                            let slot = Slot::new(live.duty.leg(), *sk, live.session.attempt(), Kind::Approve);
+                            if !live.acked && may_send(&*self.protection, &slot, &hash, "approval") {
                                 // The leader's own build passed its own policy by construction.
                                 live.acked = true;
-                                let a =
-                                    Self::msg_for(&live.session, self.self_index, SessionMsg::Ack);
+                                live.approve(&p);
+                                let body = if v2 { SessionMsg::AckFor(hash) } else { SessionMsg::Ack };
+                                let a = Self::msg_for(&live.session, self.self_index, body);
                                 send_once(&mut self.resend, net, *sk, "ACK", &a);
                                 let _ = apply(&mut live.session, &a);
                                 report.acked += 1;
@@ -815,6 +1358,8 @@ where
                     // waiting on each other's barriers.
                     if live.signature.is_none()
                         && live.acked
+                        && !live.sign_tried
+                        && !quiet
                         && (self.hold.is_none() || matches!(live.duty, Duty::Takeover(_)))
                         && turn == Some(*sk)
                         && live.ticks_in_stage >= self.sign_settle_steps
@@ -827,6 +1372,7 @@ where
                             if signers.contains(&self.self_index) {
                                 let message = self.policy.signing_message(&live.duty, &p);
                                 let attempt = live.session.attempt();
+                                live.sign_tried = true;
                                 match (self.sign)(live.duty.leg(), &message, &signers, attempt) {
                                     Ok(sig) if (self.verify)(live.duty.leg(), &message, &sig) => {
                                         live.signature = Some(sig.clone());
@@ -913,7 +1459,38 @@ where
         }
 
         for sk in finished {
-            self.live.remove(&sk);
+            if let Some(l) = self.live.remove(&sk) {
+                let done = orch.status(&l.duty.key()) == Some(DutyStatus::Done);
+                Self::note_removed(&mut self.attempt_floor, &mut self.approved_before, sk, &l, done);
+                self.rejected_mints.retain(|(s, _), _| *s != sk);
+            }
+        }
+    }
+
+    /// A session leaves `live`. If its duty is not done, a reopened session starts past the
+    /// attempts this one used and keeps what this node approved in them (guide section 8).
+    fn note_removed(
+        floor: &mut BTreeMap<[u8; 32], u32>,
+        approved_before: &mut BTreeMap<[u8; 32], Vec<Vec<u8>>>,
+        sk: [u8; 32],
+        live: &LiveSession,
+        done: bool,
+    ) {
+        if done {
+            floor.remove(&sk);
+            approved_before.remove(&sk);
+            return;
+        }
+        let next = live.session.attempt().saturating_add(1);
+        let f = floor.entry(sk).or_insert(next);
+        *f = (*f).max(next);
+        if !live.approved.is_empty() {
+            approved_before.insert(sk, live.approved.clone());
+        }
+        while floor.len() > MAX_FLOORS {
+            let Some(old) = floor.keys().next().copied() else { break };
+            floor.remove(&old);
+            approved_before.remove(&old);
         }
     }
 
@@ -962,6 +1539,15 @@ where
             live.nacked = false;
             live.signature = None;
             live.dist_acked = false;
+            live.proposal_frame = None;
+            live.early_acks.clear();
+            live.sign_tried = false;
+            // A new attempt starts its stage clock over, even if it is back in the stage the
+            // last one was in by now (an exclusion mid-Sign moves to the next attempt, whose
+            // ACKs can bring it back to Sign within one pump): otherwise its settle delay is
+            // skipped and the member starts the round before its signers.
+            live.ticks_in_stage = 0;
+            live.last_stage = live.session.stage();
         }
     }
 
@@ -984,9 +1570,10 @@ where
 // ============================================================================
 
 /// FIPS 180-4 SHA-256. In-crate so the default (std-only) build needs no hash dependency;
-/// pinned by the NIST "abc" vector in tests. Used **only** to name sessions (and by test
-/// doubles elsewhere in the crate) — never part of a consensus digest.
-pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
+/// pinned by the NIST "abc" vector in tests. Names sessions, and hashes what slashing
+/// evidence commits to (wire key ids, approvals, evidence roots), where consensus
+/// recomputes the same SHA-256 and the shared vectors pin both.
+pub fn sha256(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -1099,6 +1686,14 @@ pub(crate) mod test_support {
         /// `(from, to, kind)` frames the recipient turns away once each (its queue was
         /// full at that moment), reported to the sender as undelivered. See [`kind_of`].
         pub(crate) refuse_once: Rc<RefCell<std::collections::BTreeSet<(usize, usize, u8)>>>,
+        /// Wire v2: every frame carries a mock signature by its sending seat, receivers get
+        /// the signed frame with each message, and forwarded frames can be checked.
+        v2: bool,
+        /// A second process running this seat, if any: it has the last queue, and gets
+        /// every frame sent to the seat.
+        twin: Option<usize>,
+        /// Every message sent: `(sending process, message)`; the twin is process `n`.
+        pub(crate) sent: Rc<RefCell<Vec<(usize, WireMsg)>>>,
     }
 
     /// A message kind, for [`Bus::refuse_first`].
@@ -1108,19 +1703,69 @@ pub(crate) mod test_support {
             SessionMsg::Signature(_) => 2,
             SessionMsg::DistributeAck => 3,
             SessionMsg::Nack(_) => 4,
+            SessionMsg::AckFor(_) => 1,
             _ => 0,
         }
     }
+
+    /// The key id every mock v2 frame carries.
+    pub(crate) const MOCK_KEY_ID: [u8; 8] = [7; 8];
+
+    /// A mock v2 signature: only `seat` produces it (in these tests), and anyone checks it.
+    pub(crate) fn mock_wire_sig(seat: u16, canonical: &[u8]) -> crate::wire_auth::MsgSig {
+        let mut b = b"MOCK_WIRE_SIG".to_vec();
+        b.extend_from_slice(&seat.to_le_bytes());
+        b.extend_from_slice(canonical);
+        let h = sha256(&b);
+        let mut sig = [0u8; 64];
+        sig[..32].copy_from_slice(&h);
+        sig[32..].copy_from_slice(&sha256(&h));
+        sig
+    }
+
+    /// `msg` as `seat` would sign it in wire v2.
+    pub(crate) fn mock_frame(seat: u16, msg: &WireMsg) -> SignedFrame {
+        let canonical = msg.encode();
+        SignedFrame { sig: mock_wire_sig(seat, &canonical), canonical, key_id: MOCK_KEY_ID }
+    }
+
+    /// A signed `canonical ‖ sig` checked against the seat its header names.
+    pub(crate) fn mock_verify_frame(bytes: &[u8]) -> Option<(WireMsg, SignedFrame)> {
+        let (canonical, sig) = crate::wire_auth::split_signed(bytes)?;
+        let msg = WireMsg::decode(canonical).ok()?;
+        (mock_wire_sig(msg.from, canonical) == sig)
+            .then(|| (msg, SignedFrame { canonical: canonical.to_vec(), sig, key_id: MOCK_KEY_ID }))
+    }
+
     pub(crate) struct NodeNet {
         bus: Bus,
+        /// The seat this process signs as.
         index: usize,
+        /// The queue it reads (its seat's, or the twin's).
+        queue: usize,
     }
     impl Bus {
         pub(crate) fn new(n: usize) -> Bus {
             Bus {
                 queues: Rc::new(RefCell::new(vec![VecDeque::new(); n])),
                 refuse_once: Rc::new(RefCell::new(std::collections::BTreeSet::new())),
+                v2: false,
+                twin: None,
+                sent: Rc::new(RefCell::new(Vec::new())),
             }
+        }
+        /// A wire-v2 bus.
+        pub(crate) fn new_v2(n: usize) -> Bus {
+            Bus { v2: true, ..Bus::new(n) }
+        }
+        /// A wire-v2 bus where a second process also runs seat `seat`.
+        pub(crate) fn with_twin(n: usize, seat: usize) -> Bus {
+            let bus = Bus::new_v2(n);
+            bus.queues.borrow_mut().push(VecDeque::new());
+            Bus { twin: Some(seat), ..bus }
+        }
+        fn seats(&self) -> usize {
+            self.queues.borrow().len() - usize::from(self.twin.is_some())
         }
         /// Make `to` turn away the first frame of `kind` from `from`.
         pub(crate) fn refuse_first(&self, from: usize, to: usize, kind: u8) {
@@ -1130,36 +1775,80 @@ pub(crate) mod test_support {
             self.refuse_once.borrow_mut().remove(&(from, to, kind_of(&msg.body)))
         }
         pub(crate) fn node(&self, index: usize) -> NodeNet {
-            NodeNet { bus: self.clone(), index }
+            NodeNet { bus: self.clone(), index, queue: index }
+        }
+        /// The second process of the twinned seat.
+        pub(crate) fn twin_node(&self) -> NodeNet {
+            let seat = self.twin.expect("a bus with a twin");
+            NodeNet { bus: self.clone(), index: seat, queue: self.seats() }
+        }
+        /// Messages process `process` sent, in order.
+        pub(crate) fn sent_by(&self, process: usize) -> Vec<WireMsg> {
+            self.sent.borrow().iter().filter(|(p, _)| *p == process).map(|(_, m)| m.clone()).collect()
+        }
+        fn deliver(&self, seat: usize, bytes: &[u8]) {
+            let mut q = self.queues.borrow_mut();
+            q[seat].push_back(bytes.to_vec());
+            if self.twin == Some(seat) {
+                let last = q.len() - 1;
+                q[last].push_back(bytes.to_vec());
+            }
+        }
+    }
+    impl NodeNet {
+        fn bytes(&self, msg: &WireMsg) -> Vec<u8> {
+            if self.bus.v2 {
+                mock_frame(self.index as u16, msg).wire_bytes()
+            } else {
+                msg.encode()
+            }
         }
     }
     impl SessionTransport for NodeNet {
         fn broadcast(&mut self, msg: &WireMsg) -> Result<(), crate::wire::MeshError> {
-            let bytes = msg.encode();
-            let n = self.bus.queues.borrow().len();
+            self.bus.sent.borrow_mut().push((self.queue, msg.clone()));
+            let bytes = self.bytes(msg);
+            let n = self.bus.seats();
             let mut failed = Vec::new();
             for i in (0..n).filter(|&i| i != self.index) {
                 if self.bus.refused(self.index, i, msg) {
                     failed.push((i as u16, "queue full".to_string()));
                 } else {
-                    self.bus.queues.borrow_mut()[i].push_back(bytes.clone());
+                    self.bus.deliver(i, &bytes);
                 }
             }
             if failed.is_empty() { Ok(()) } else { Err(crate::wire::MeshError::Undelivered(failed)) }
         }
         fn send_to(&mut self, peer: u16, msg: &WireMsg) -> Result<(), crate::wire::MeshError> {
+            self.bus.sent.borrow_mut().push((self.queue, msg.clone()));
             if self.bus.refused(self.index, peer as usize, msg) {
                 return Err(crate::wire::MeshError::Undelivered(vec![(peer, "queue full".into())]));
             }
-            self.bus.queues.borrow_mut()[peer as usize].push_back(msg.encode());
+            let bytes = self.bytes(msg);
+            self.bus.deliver(peer as usize, &bytes);
             Ok(())
         }
         fn poll(&mut self) -> Result<Option<WireMsg>, crate::wire::MeshError> {
-            let next = self.bus.queues.borrow_mut()[self.index].pop_front();
-            match next {
-                Some(b) => Ok(Some(WireMsg::decode(&b).expect("decode"))),
-                None => Ok(None),
+            Ok(self.poll_signed()?.map(|(m, _)| m))
+        }
+        fn poll_signed(&mut self) -> Result<Option<(WireMsg, Option<SignedFrame>)>, crate::wire::MeshError> {
+            loop {
+                let next = self.bus.queues.borrow_mut()[self.queue].pop_front();
+                let Some(b) = next else { return Ok(None) };
+                if !self.bus.v2 {
+                    return Ok(Some((WireMsg::decode(&b).expect("decode"), None)));
+                }
+                // A frame whose signature does not match its sender is dropped, as the mesh would.
+                if let Some((m, f)) = mock_verify_frame(&b) {
+                    return Ok(Some((m, Some(f))));
+                }
             }
+        }
+        fn verify_forwarded(&self, inner: &[u8]) -> Option<(WireMsg, SignedFrame)> {
+            if self.bus.v2 { mock_verify_frame(inner) } else { None }
+        }
+        fn sends_v2(&self) -> bool {
+            self.bus.v2
         }
     }
 
@@ -1572,18 +2261,22 @@ mod tests {
     }
 
     #[test]
-    fn holders_one_attempt_apart_never_reach_the_threshold_on_their_own() {
-        // What the gate is for. Each group is an attempt ahead of the next, so at most three of
-        // the six ever answer the same proposal, and every cycle ends as the last one did.
+    fn holders_one_attempt_apart_meet_by_following_the_later_leader() {
+        // What the gate is for. Each group is an attempt ahead of the next, so before catch-up
+        // at most three of the six ever answered the same proposal, and every cycle ended as
+        // the last one did (the split never healed). Without the gate, a member that has not
+        // approved anything now follows the leader of a later attempt (guide section 8), and
+        // the groups meet.
         let (n, t, timeout) = (6, 4, 4);
         let bus = Bus::new(n);
         let mut nodes = staggered_holders(timeout, &bus, n, t);
         let seen = [0, 0, 0, 4, 4, 8];
         let all: Vec<usize> = (0..n).collect();
         run_staggered(&mut nodes, &seen, &all, 600, |_| 0);
-        for node in &nodes {
-            assert!(node.completions.borrow().is_empty(), "the split never heals by itself");
-        }
+        // The last holder saw the duty after the others had signed it: it approved nothing
+        // the aggregate could be checked against, so on-chain reconciliation settles it there.
+        let done = nodes.iter().filter(|nd| nd.completions.borrow().len() == 1).count();
+        assert!(done >= t, "the duty was signed: {done} holders completed it");
     }
 
     #[test]
@@ -2193,5 +2886,603 @@ mod tests {
         g.crossed();
         assert!(!g.due());
         assert_eq!(g.first_attempt(6), 34 * 6, "the same on every node, and at least a cycle apart");
+    }
+
+    // ---- slashing (guide 7.8, 8 and the R9, R8, R10a tests) ------------------------------
+
+    use super::test_support::mock_frame;
+    use crate::instance::heartbeat_session;
+    use std::cell::Cell;
+
+    fn contracts_at(addr: u8) -> BTreeMap<u64, [u8; 20]> {
+        let mut m = BTreeMap::new();
+        m.insert(1u64, [addr; 20]);
+        m
+    }
+
+    fn sk_of(duty: &Duty) -> [u8; 32] {
+        session_key(duty.leg(), 2, &duty.key())
+    }
+
+    /// The leader of `attempt` as a fresh session sees it.
+    fn leader_of(n: usize, t: usize, duty: &Duty, attempt: u32) -> usize {
+        Session::start_at(&committee(n, t), duty.leg(), Vec::new(), sk_of(duty), 0, attempt).unwrap().leader()
+    }
+
+    fn wmsg(duty: &Duty, attempt: u32, from: usize, body: SessionMsg) -> WireMsg {
+        WireMsg { leg: duty.leg(), epoch: 2, payload_hash: sk_of(duty), attempt, from: from as u16, body }
+    }
+
+    fn proposal_at(addr: u8, duty: &Duty) -> Vec<u8> {
+        MintPolicy { contracts: contracts_at(addr) }.build(duty).unwrap()
+    }
+
+    fn is_signing_traffic(m: &WireMsg) -> bool {
+        matches!(
+            m.body,
+            SessionMsg::Propose(_)
+                | SessionMsg::Ack
+                | SessionMsg::AckFor(_)
+                | SessionMsg::Nack(_)
+                | SessionMsg::Round(_)
+                | SessionMsg::Signature(_)
+                | SessionMsg::DistributeAck
+                | SessionMsg::Ready
+        )
+    }
+
+    fn set_clock(node: &mut Node, clock: &Rc<Cell<u64>>) {
+        let c = clock.clone();
+        node.coord.clock = Box::new(move || c.get());
+    }
+
+    fn probe(from: usize, id: [u8; 16]) -> WireMsg {
+        WireMsg { leg: Leg::Pgw, epoch: 2, payload_hash: heartbeat_session(), attempt: 0, from: from as u16, body: SessionMsg::Probe(id) }
+    }
+
+    fn tmpdir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "bridge-coord-{tag}-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    /// R9 prevention: a member that approved one proposal in an attempt never approves another
+    /// in it, even after a restart with a view that accepts the other (the record says no).
+    #[test]
+    fn a_member_approves_only_one_proposal_per_attempt() {
+        let (n, t) = (6, 4);
+        let bus = Bus::new_v2(n);
+        let duty = Duty::Mint(mint_ev(1000));
+        let leader = leader_of(n, t, &duty, 0);
+        let me = (leader + 1) % n;
+        let mut node = make_node(n, t, me, &bus);
+        node.orch.observe(duty.clone());
+        node.coord.step(&mut node.orch, &mut node.net);
+        let p = proposal_at(0x33, &duty);
+        bus.node(leader).send_to(me as u16, &wmsg(&duty, 0, leader, SessionMsg::Propose(p.clone()))).unwrap();
+        node.coord.step(&mut node.orch, &mut node.net);
+
+        let mut restarted = make_node(n, t, me, &bus);
+        restarted.coord.policy = MintPolicy { contracts: contracts_at(0x44) };
+        restarted.coord.protection = node.coord.protection.clone();
+        restarted.orch.observe(duty.clone());
+        restarted.coord.step(&mut restarted.orch, &mut restarted.net);
+        let p2 = proposal_at(0x44, &duty);
+        bus.node(leader).send_to(me as u16, &wmsg(&duty, 0, leader, SessionMsg::Propose(p2))).unwrap();
+        restarted.coord.step(&mut restarted.orch, &mut restarted.net);
+
+        let approvals: Vec<WireMsg> = bus
+            .sent_by(me)
+            .into_iter()
+            .filter(|m| m.attempt == 0 && matches!(m.body, SessionMsg::AckFor(_) | SessionMsg::Ack))
+            .collect();
+        assert_eq!(approvals.len(), 1, "one approval in the attempt: {approvals:?}");
+        assert_eq!(approvals[0].body, SessionMsg::AckFor(sha256(&p)), "and it names what it approved");
+    }
+
+    #[test]
+    fn six_nodes_complete_a_mint_with_named_approvals() {
+        let (n, t) = (6, 4);
+        let bus = Bus::new_v2(n);
+        let mut nodes: Vec<Node> = (0..n).map(|i| make_node(n, t, i, &bus)).collect();
+        for node in &mut nodes {
+            node.orch.observe(Duty::Mint(mint_ev(1000)));
+        }
+        let all: Vec<usize> = (0..n).collect();
+        run_steps(&mut nodes, &all, 12);
+        for (i, node) in nodes.iter().enumerate() {
+            assert_eq!(node.completions.borrow().len(), 1, "node {i} completed");
+            assert!(node.coord.conflicts.is_empty() && node.coord.faulty.is_empty(), "node {i}: nobody is accused");
+        }
+        let sent = bus.sent.borrow();
+        assert!(sent.iter().any(|(_, m)| matches!(m.body, SessionMsg::AckFor(_))), "approvals name the proposal");
+        assert!(!sent.iter().any(|(_, m)| m.body == SessionMsg::Ack), "no bare ACK in wire v2");
+        assert!(!sent.iter().any(|(_, m)| matches!(m.body, SessionMsg::Forward(_))), "nothing to show");
+    }
+
+    #[test]
+    fn six_nodes_complete_a_mint_with_slashing_protection() {
+        let (n, t) = (6, 4);
+        let bus = Bus::new_v2(n);
+        let dirs: Vec<_> = (0..n).map(|i| tmpdir(&format!("record{i}"))).collect();
+        let mut nodes: Vec<Node> = (0..n).map(|i| make_node(n, t, i, &bus)).collect();
+        for (node, dir) in nodes.iter_mut().zip(&dirs) {
+            let record = crate::protection::DiskRecord::open(dir, true).unwrap();
+            node.coord.protection = crate::protection::Guard::new(Box::new(record));
+            node.orch.observe(Duty::Mint(mint_ev(1000)));
+        }
+        let all: Vec<usize> = (0..n).collect();
+        run_steps(&mut nodes, &all, 12);
+        let duty = Duty::Mint(mint_ev(1000));
+        let leader = leader_of(n, t, &duty, 0);
+        for (i, (node, dir)) in nodes.iter().zip(&dirs).enumerate() {
+            assert_eq!(node.completions.borrow().len(), 1, "node {i} completed");
+            let records = std::fs::read_dir(dir)
+                .unwrap()
+                .filter(|e| !e.as_ref().unwrap().file_name().to_string_lossy().starts_with('.'))
+                .count();
+            let expect = if i == leader { 2 } else { 1 }; // its approval (and the leader's proposal)
+            assert_eq!(records, expect, "node {i}: what it sent is recorded");
+        }
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// R8 through R9's rule: members holding different proposals of one leader approve each
+    /// their own; an approval naming the other one is not counted, and both are shown.
+    #[test]
+    fn an_equivocating_leader_is_proven_by_forwarding() {
+        let (n, t) = (6, 4);
+        let bus = Bus::new_v2(n);
+        let duty = Duty::Mint(mint_ev(1000));
+        let leader = leader_of(n, t, &duty, 0);
+        let honest: Vec<usize> = (0..n).filter(|&i| i != leader).collect();
+        let mut nodes: Vec<Node> = (0..n).map(|i| make_node(n, t, i, &bus)).collect();
+        // Two views, each accepting one of the leader's versions (a policy is strict).
+        for &i in &honest[2..] {
+            nodes[i].coord.policy = MintPolicy { contracts: contracts_at(0x44) };
+        }
+        for &i in &honest {
+            nodes[i].orch.observe(duty.clone());
+        }
+        run_steps(&mut nodes, &honest, 1);
+        let (p, p2) = (proposal_at(0x33, &duty), proposal_at(0x44, &duty));
+        for (k, &i) in honest.iter().enumerate() {
+            let body = SessionMsg::Propose(if k < 2 { p.clone() } else { p2.clone() });
+            bus.node(leader).send_to(i as u16, &wmsg(&duty, 0, leader, body)).unwrap();
+        }
+        run_steps(&mut nodes, &honest, 6);
+        for &i in &honest {
+            let c = &nodes[i].coord;
+            assert!(c.faulty.contains(&(leader as u16)), "node {i} excluded the leader");
+            assert!(
+                c.conflicts.iter().any(|x| x.accused == leader as u16 && x.check == crate::detect::CHECK_CONFLICTING_PROPOSALS),
+                "node {i} holds the proof"
+            );
+        }
+    }
+
+    /// The fault-injection transport on a leader: odd peers get a second version, which a
+    /// strict policy rejects and shows; the leader is proven, excluded, and stops itself.
+    #[test]
+    fn an_injected_split_proposal_is_proven_and_the_leader_excluded() {
+        let (n, t) = (6, 4);
+        let bus = Bus::new_v2(n);
+        let duty = Duty::Mint(mint_ev(1000));
+        let leader = leader_of(n, t, &duty, 0);
+        let mut nodes: Vec<Node> = (0..n).map(|i| make_node(n, t, i, &bus)).collect();
+        let plan = crate::fault::FaultPlan::parse("conflicting-proposals").unwrap();
+        let mut faulty = crate::fault::FaultyTransport::new(bus.node(leader), plan, leader as u16, n);
+        for node in &mut nodes {
+            node.orch.observe(duty.clone());
+        }
+        for _ in 0..30 {
+            for (i, node) in nodes.iter_mut().enumerate() {
+                if i == leader {
+                    node.coord.step(&mut node.orch, &mut faulty);
+                } else {
+                    node.coord.step(&mut node.orch, &mut node.net);
+                }
+            }
+        }
+        for (i, node) in nodes.iter().enumerate().filter(|(i, _)| *i != leader) {
+            assert!(node.coord.faulty.contains(&(leader as u16)), "node {i} excluded the leader");
+            assert!(node.coord.conflicts.iter().any(|c| c.accused == leader as u16 && c.check == 4), "node {i}");
+            assert_eq!(node.completions.borrow().len(), 1, "node {i}: the duty still completes");
+        }
+        assert!(nodes[leader].coord.stop.is_some(), "shown its own two proposals, the leader stops");
+    }
+
+    /// R8's second rule: a member that rejects a proposal shows it, so one that accepted the
+    /// leader's other version has proof, although nobody approved both.
+    #[test]
+    fn a_split_proposal_the_policy_rejects_is_still_proven() {
+        let (n, t) = (6, 4);
+        let bus = Bus::new_v2(n);
+        let duty = Duty::Mint(mint_ev(1000));
+        let leader = leader_of(n, t, &duty, 0);
+        let (a, b) = ((leader + 1) % n, (leader + 2) % n);
+        let mut nodes: Vec<Node> = (0..n).map(|i| make_node(n, t, i, &bus)).collect();
+        for i in [a, b] {
+            nodes[i].orch.observe(duty.clone());
+        }
+        run_steps(&mut nodes, &[a, b], 1);
+        let p = proposal_at(0x33, &duty);
+        let mut bad = p.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        bus.node(leader).send_to(a as u16, &wmsg(&duty, 0, leader, SessionMsg::Propose(p))).unwrap();
+        bus.node(leader).send_to(b as u16, &wmsg(&duty, 0, leader, SessionMsg::Propose(bad))).unwrap();
+        run_steps(&mut nodes, &[a, b], 3);
+        for i in [a, b] {
+            assert!(nodes[i].coord.conflicts.iter().any(|c| c.accused == leader as u16 && c.check == 4), "node {i}");
+        }
+    }
+
+    #[test]
+    fn a_rejected_honest_proposal_proves_nothing() {
+        let (n, t) = (6, 4);
+        let bus = Bus::new_v2(n);
+        let duty = Duty::Mint(mint_ev(1000));
+        let dissenter = (leader_of(n, t, &duty, 0) + 1) % n;
+        let mut nodes: Vec<Node> = (0..n).map(|i| make_node(n, t, i, &bus)).collect();
+        nodes[dissenter].coord.policy = MintPolicy { contracts: contracts_at(0x44) };
+        for node in &mut nodes {
+            node.orch.observe(duty.clone());
+        }
+        let all: Vec<usize> = (0..n).collect();
+        run_steps(&mut nodes, &all, 12);
+        assert!(bus.sent_by(dissenter).iter().any(|m| matches!(m.body, SessionMsg::Forward(_))), "the rejected proposal was shown");
+        for (i, node) in nodes.iter().enumerate() {
+            assert!(node.coord.conflicts.is_empty() && node.coord.faulty.is_empty(), "node {i}: one message twice proves nothing");
+            assert!(node.coord.stop.is_none());
+            let expect = usize::from(i != dissenter);
+            assert_eq!(node.completions.borrow().len(), expect, "node {i}");
+        }
+    }
+
+    #[test]
+    fn a_restarted_leader_proposes_what_it_proposed_before() {
+        let (n, t) = (6, 4);
+        let bus = Bus::new_v2(n);
+        let duty = Duty::Mint(mint_ev(1000));
+        let leader = leader_of(n, t, &duty, 0);
+        let mut node = make_node(n, t, leader, &bus);
+        node.orch.observe(duty.clone());
+        node.coord.step(&mut node.orch, &mut node.net);
+        let mut restarted = make_node(n, t, leader, &bus);
+        restarted.coord.policy = MintPolicy { contracts: contracts_at(0x44) };
+        restarted.coord.protection = node.coord.protection.clone();
+        restarted.orch.observe(duty.clone());
+        restarted.coord.step(&mut restarted.orch, &mut restarted.net);
+        restarted.coord.step(&mut restarted.orch, &mut restarted.net);
+        let proposals: Vec<Vec<u8>> = bus
+            .sent_by(leader)
+            .into_iter()
+            .filter_map(|m| match m.body {
+                SessionMsg::Propose(p) if m.attempt == 0 => Some(p),
+                _ => None,
+            })
+            .collect();
+        assert!(proposals.len() >= 2, "both processes proposed");
+        assert!(proposals.iter().all(|p| *p == proposal_at(0x33, &duty)), "the recorded proposal, every time");
+    }
+
+    /// R10a: a member whose own view rejects a mint keeps every signed approval of it.
+    #[test]
+    fn approvals_of_a_mint_this_node_rejected_are_kept() {
+        let (n, t) = (6, 4);
+        let bus = Bus::new_v2(n);
+        let duty = Duty::Mint(mint_ev(1000));
+        let leader = leader_of(n, t, &duty, 0);
+        let dissenter = (leader + 1) % n;
+        let mut nodes: Vec<Node> = (0..n).map(|i| make_node(n, t, i, &bus)).collect();
+        nodes[dissenter].coord.policy = MintPolicy { contracts: contracts_at(0x44) };
+        for node in &mut nodes {
+            node.orch.observe(duty.clone());
+        }
+        let all: Vec<usize> = (0..n).collect();
+        run_steps(&mut nodes, &all, 12);
+        let p = proposal_at(0x33, &duty);
+        let kept = &nodes[dissenter].coord.mint_approvals;
+        let approvers: BTreeSet<u16> = kept.iter().map(|a| a.approver).collect();
+        assert_eq!(approvers.len(), kept.len(), "once per approver");
+        assert!(approvers.len() >= t, "every approver it heard: {approvers:?}");
+        assert!(approvers.contains(&(leader as u16)), "the leader approves its own proposal too");
+        for a in kept {
+            let (prop, appr) = (a.proposal.msg().unwrap(), a.approval.msg().unwrap());
+            assert_eq!(prop.body, SessionMsg::Propose(p.clone()));
+            assert_eq!(usize::from(prop.from), leader);
+            assert_eq!(appr.body, SessionMsg::AckFor(sha256(&p)));
+            assert_eq!(appr.from, a.approver);
+        }
+        for (i, node) in nodes.iter().enumerate().filter(|(i, _)| *i != dissenter) {
+            assert!(node.coord.mint_approvals.is_empty(), "node {i} rejected nothing");
+        }
+    }
+
+    #[test]
+    fn a_member_behind_follows_the_leader_of_a_later_attempt() {
+        let (n, t) = (6, 4);
+        let bus = Bus::new(n);
+        let duty = Duty::Mint(mint_ev(1000));
+        let p = proposal_at(0x33, &duty);
+        let me = (0..n).find(|&i| (0..=2).all(|a| leader_of(n, t, &duty, a) != i)).unwrap();
+        let mut node = make_node(n, t, me, &bus);
+        node.orch.observe(duty.clone());
+        node.coord.step(&mut node.orch, &mut node.net);
+        // The leader attempt 2 has for a member whose attempts 0 and 1 timed out (a third
+        // timeout would leave fewer than t+1 members).
+        let mut s = node.coord.live.values().next().unwrap().session.clone();
+        while s.attempt() < 2 {
+            s.on_timeout().unwrap();
+        }
+        let leader2 = s.leader();
+        let other = (0..n).find(|&i| i != leader2 && i != me).unwrap();
+        bus.node(other).send_to(me as u16, &wmsg(&duty, 2, other, SessionMsg::Propose(p.clone()))).unwrap();
+        bus.node(leader2).send_to(me as u16, &wmsg(&duty, MAX_ATTEMPT_CATCH_UP + 1, leader2, SessionMsg::Propose(p.clone()))).unwrap();
+        node.coord.step(&mut node.orch, &mut node.net);
+        assert_eq!(node.coord.live.values().next().unwrap().session.attempt(), 0, "not a leader's, or too far ahead");
+        bus.node(leader2).send_to(me as u16, &wmsg(&duty, 2, leader2, SessionMsg::Propose(p.clone()))).unwrap();
+        node.coord.step(&mut node.orch, &mut node.net);
+        let live = node.coord.live.values().next().unwrap();
+        assert_eq!(live.session.attempt(), 2, "followed the leader of attempt 2");
+        assert!(live.acked, "and approved its proposal there");
+    }
+
+    #[test]
+    fn a_member_excluded_mid_signing_does_not_stall_the_duty() {
+        let (n, t) = (6, 4);
+        let bus = Bus::new(n);
+        let mut nodes: Vec<Node> = (0..n).map(|i| make_node(n, t, i, &bus)).collect();
+        for node in &mut nodes {
+            node.coord.sign_settle_steps = 5; // stay in Sign for a few steps
+            node.orch.observe(Duty::Mint(mint_ev(1000)));
+        }
+        let all: Vec<usize> = (0..n).collect();
+        run_steps(&mut nodes, &all, 3);
+        for (i, node) in nodes.iter().enumerate() {
+            let live = node.coord.live.values().next().unwrap();
+            assert_eq!(live.session.stage(), Stage::Sign, "node {i} is about to sign");
+        }
+        let live = nodes[0].coord.live.values().next().unwrap();
+        let leader = live.session.leader();
+        let signers = live.session.canonical_signers().unwrap();
+        let m = signers.iter().copied().find(|&s| usize::from(s) != leader).unwrap();
+        for (i, node) in nodes.iter_mut().enumerate() {
+            if i != usize::from(m) {
+                node.coord.exclude(m, "test");
+            }
+        }
+        run_steps(&mut nodes, &all, 40);
+        for (i, node) in nodes.iter().enumerate().filter(|(i, _)| *i != usize::from(m)) {
+            assert_eq!(node.completions.borrow().len(), 1, "node {i} completed without member {m}");
+        }
+    }
+
+    #[test]
+    fn a_requeued_duty_never_reuses_an_attempt() {
+        let (n, t) = (6, 4);
+        let bus = Bus::new(n);
+        let mut node = make_node(n, t, 0, &bus);
+        node.coord.complete = Box::new(|_: &Duty, _: &[u8], _: &[u8]| ExecOutcome::Retry);
+        let duty = Duty::Mint(mint_ev(1000));
+        node.orch.observe(duty.clone());
+        node.coord.step(&mut node.orch, &mut node.net);
+        let live = node.coord.live.values().next().unwrap();
+        let (leader, attempt) = (live.session.leader(), live.session.attempt());
+        let p = proposal_at(0x33, &duty);
+        if leader != 0 {
+            bus.node(leader).send_to(0, &wmsg(&duty, attempt, leader, SessionMsg::Propose(p.clone()))).unwrap();
+            node.coord.step(&mut node.orch, &mut node.net);
+        }
+        let aggregate = mock_sign(duty.leg(), &p, &[0], 0).unwrap();
+        bus.node(1).send_to(0, &wmsg(&duty, attempt, 1, SessionMsg::Signature(aggregate))).unwrap();
+        node.coord.step(&mut node.orch, &mut node.net);
+        assert_eq!(node.coord.live_count(), 0, "the hand-off failed: the duty went back to the queue");
+        node.coord.step(&mut node.orch, &mut node.net);
+        let reopened = node.coord.live.values().next().expect("reopened");
+        assert!(reopened.session.attempt() > attempt, "attempt {attempt} is never used again");
+        assert_eq!(reopened.approved, vec![p], "what it approved comes along");
+    }
+
+    #[test]
+    fn an_aggregate_from_another_attempt_completes_only_over_an_approved_proposal() {
+        let (n, t) = (6, 4);
+        let duty = Duty::Mint(mint_ev(1000));
+        let p = proposal_at(0x33, &duty);
+        let leader = leader_of(n, t, &duty, 0);
+        let me = (leader + 1) % n;
+        let other = (leader + 2) % n;
+        let good = mock_sign(duty.leg(), &p, &[0], 0).unwrap();
+        let wrong = mock_sign(duty.leg(), &proposal_at(0x44, &duty), &[0], 0).unwrap();
+        for (approve, aggregate, completes) in [(true, &good, true), (false, &good, false), (true, &wrong, false)] {
+            let bus = Bus::new(n);
+            let mut node = make_node(n, t, me, &bus);
+            node.orch.observe(duty.clone());
+            node.coord.step(&mut node.orch, &mut node.net);
+            if approve {
+                bus.node(leader).send_to(me as u16, &wmsg(&duty, 0, leader, SessionMsg::Propose(p.clone()))).unwrap();
+                node.coord.step(&mut node.orch, &mut node.net);
+            }
+            // This node moved on to attempt 1; the aggregate is attempt 0's.
+            node.coord.live.values_mut().next().unwrap().session.on_timeout().unwrap();
+            bus.node(other).send_to(me as u16, &wmsg(&duty, 0, other, SessionMsg::Signature(aggregate.clone()))).unwrap();
+            node.coord.step(&mut node.orch, &mut node.net);
+            assert_eq!(node.completions.borrow().len(), usize::from(completes), "approved {approve}, completes {completes}");
+        }
+    }
+
+    #[test]
+    fn a_restarted_process_is_not_a_duplicate() {
+        let bus = Bus::new_v2(6);
+        let mut node = make_node(6, 4, 0, &bus);
+        let clock = Rc::new(Cell::new(1_000));
+        set_clock(&mut node, &clock);
+        node.coord.instance = Some(InstanceWatch::new([0; 16]));
+        for id in [[0xa; 16], [0xb; 16], [0xb; 16], [0xb; 16]] {
+            bus.node(1).send_to(0, &probe(1, id)).unwrap();
+            node.coord.step(&mut node.orch, &mut node.net);
+            clock.set(clock.get() + 60);
+        }
+        assert!(!bus.sent_by(0).iter().any(|m| matches!(m.body, SessionMsg::Forward(_))), "A then B is a restart");
+        assert!(bus.sent_by(0).iter().any(|m| matches!(m.body, SessionMsg::Probe(_))), "its own heartbeats go out");
+    }
+
+    #[test]
+    fn two_processes_of_one_seat_are_shown_and_stop() {
+        let (n, t, seat) = (6, 4, 1);
+        let bus = Bus::with_twin(n, seat);
+        let clock = Rc::new(Cell::new(1_000));
+        let mut nodes: Vec<Node> = (0..n).map(|i| make_node(n, t, i, &bus)).collect();
+        let mut twin = make_node(n, t, seat, &bus);
+        twin.net = bus.twin_node();
+        for (i, node) in nodes.iter_mut().enumerate() {
+            set_clock(node, &clock);
+            node.coord.instance = Some(InstanceWatch::new([i as u8 + 1; 16]));
+        }
+        set_clock(&mut twin, &clock);
+        twin.coord.instance = Some(InstanceWatch::new([0xee; 16]));
+        for _ in 0..6 {
+            for node in nodes.iter_mut() {
+                node.coord.step(&mut node.orch, &mut node.net);
+            }
+            twin.coord.step(&mut twin.orch, &mut twin.net);
+            clock.set(clock.get() + 60);
+        }
+        assert!(nodes[seat].coord.stop.is_some(), "shown the other process's heartbeat, the seat stops");
+        assert!(twin.coord.stop.is_some(), "and so does the other process");
+        assert!(twin.coord.protection.stopped().is_some(), "every claim is refused from now on");
+        for (i, node) in nodes.iter().enumerate().filter(|(i, _)| *i != seat) {
+            assert!(node.coord.stop.is_none(), "node {i} only shows, never acts against another");
+            assert!(node.coord.faulty.is_empty(), "node {i}");
+        }
+    }
+
+    #[test]
+    fn a_replayed_heartbeat_of_an_earlier_run_does_not_stop_the_node() {
+        let bus = Bus::new_v2(6);
+        let mut node = make_node(6, 4, 0, &bus);
+        let clock = Rc::new(Cell::new(10_000));
+        set_clock(&mut node, &clock);
+        node.coord.instance = Some(InstanceWatch::new([0xa; 16]));
+        node.coord.step(&mut node.orch, &mut node.net);
+        // Member 1 kept a heartbeat this seat signed in its earlier run (another id, stamped
+        // before this process started) and forwards it to it.
+        let show = |stamp: u32| {
+            let hb = WireMsg { attempt: stamp, ..probe(0, [0xb; 16]) };
+            let f = mock_frame(0, &hb);
+            bus.node(1).send_to(0, &WireMsg { from: 1, body: SessionMsg::Forward(f.wire_bytes()), ..probe(1, [0; 16]) }).unwrap();
+        };
+        for stamp in [0, 9_000, 9_999] {
+            show(stamp);
+            clock.set(clock.get() + 60);
+            node.coord.step(&mut node.orch, &mut node.net);
+            assert!(node.coord.stop.is_none(), "stamped {stamp}: before this process started, so no proof");
+        }
+        // One stamped since its start is proof: another process is signing now.
+        show(10_030);
+        node.coord.step(&mut node.orch, &mut node.net);
+        assert!(node.coord.stop.is_some(), "a heartbeat of another process, sent since this one started");
+        // Its own heartbeats carry its clock.
+        assert!(bus.sent_by(0).iter().any(|m| matches!(m.body, SessionMsg::Probe(_)) && m.attempt == 10_000));
+    }
+
+    #[test]
+    fn proof_against_this_node_stops_signing() {
+        let (n, t) = (6, 4);
+        let bus = Bus::new_v2(n);
+        let duty = Duty::Mint(mint_ev(1000));
+        let mut node = make_node(n, t, 0, &bus);
+        let first = mock_frame(0, &wmsg(&duty, 0, 0, SessionMsg::Propose(proposal_at(0x33, &duty))));
+        let second = mock_frame(0, &wmsg(&duty, 0, 0, SessionMsg::Propose(proposal_at(0x44, &duty))));
+        for f in [&first, &second] {
+            bus.node(1).send_to(0, &wmsg(&duty, 0, 1, SessionMsg::Forward(f.wire_bytes()))).unwrap();
+        }
+        node.coord.step(&mut node.orch, &mut node.net);
+        assert!(node.coord.stop.is_some(), "its own two signed versions stop it");
+        assert!(node.coord.faulty.is_empty() && node.coord.conflicts.is_empty(), "it does not accuse itself");
+        let slot = Slot::new(Leg::Pevm, [1; 32], 0, Kind::Approve);
+        assert!(node.coord.protection.claim(&slot, b"x").is_err(), "no claim succeeds after a stop");
+        node.orch.observe(duty);
+        for _ in 0..10 {
+            node.coord.step(&mut node.orch, &mut node.net);
+        }
+        assert_eq!(node.coord.live_count(), 0);
+        assert!(!bus.sent_by(0).iter().any(is_signing_traffic), "a stopped node sends nothing of a session");
+    }
+
+    #[test]
+    fn a_stop_outlasts_the_solvency_hold_and_silences_the_node() {
+        let (n, t) = (6, 4);
+        let bus = Bus::new_v2(n);
+        let mut nodes: Vec<Node> = (0..n).map(|i| make_node(n, t, i, &bus)).collect();
+        let stopped = 3;
+        nodes[stopped].coord.stop_signing("test");
+        for node in &mut nodes {
+            node.coord.hold = Some("held".into());
+            node.orch.observe(Duty::Mint(mint_ev(1000)));
+        }
+        let all: Vec<usize> = (0..n).collect();
+        run_steps(&mut nodes, &all, 5);
+        for node in &mut nodes {
+            node.coord.hold = None;
+        }
+        run_steps(&mut nodes, &all, 40);
+        assert!(nodes[stopped].coord.stop.is_some(), "lifting the hold does not lift a stop");
+        assert!(nodes[stopped].completions.borrow().is_empty());
+        assert_eq!(nodes[stopped].coord.live_count(), 0);
+        assert!(!bus.sent_by(stopped).iter().any(is_signing_traffic), "the stopped node stayed silent");
+        for (i, node) in nodes.iter().enumerate().filter(|(i, _)| *i != stopped) {
+            assert_eq!(node.completions.borrow().len(), 1, "node {i} completed without it");
+        }
+    }
+
+    #[test]
+    fn the_quiet_period_opens_nothing() {
+        let (n, t) = (6, 4);
+        let bus = Bus::new_v2(n);
+        let mut node = make_node(n, t, 0, &bus);
+        let clock = Rc::new(Cell::new(1_000));
+        set_clock(&mut node, &clock);
+        node.coord.quiet_until = Some(1_300);
+        node.coord.instance = Some(InstanceWatch::new([1; 16]));
+        node.orch.observe(Duty::Mint(mint_ev(1000)));
+        while clock.get() < 1_300 {
+            node.coord.step(&mut node.orch, &mut node.net);
+            clock.set(clock.get() + 30);
+        }
+        assert_eq!(node.coord.live_count(), 0, "no session opens while quiet");
+        let sent = bus.sent_by(0);
+        assert!(!sent.is_empty() && sent.iter().all(|m| matches!(m.body, SessionMsg::Probe(_))), "only heartbeats");
+        node.coord.step(&mut node.orch, &mut node.net);
+        assert_eq!(node.coord.live_count(), 1, "the duty opens once the quiet period is over");
+    }
+
+    #[test]
+    fn a_seat_forfeited_on_chain_is_excluded() {
+        let (n, t) = (6, 4);
+        let bus = Bus::new_v2(n);
+        let mut nodes: Vec<Node> = (0..n).map(|i| make_node(n, t, i, &bus)).collect();
+        let slashed = 2u16;
+        for node in &mut nodes {
+            node.coord.exclude_slashed(&[slashed]);
+            node.orch.observe(Duty::Mint(mint_ev(1000)));
+        }
+        assert!(nodes[2].coord.stop.is_some(), "the slashed node stops itself");
+        let all: Vec<usize> = (0..n).collect();
+        run_steps(&mut nodes, &all, 1);
+        for (i, node) in nodes.iter().enumerate().filter(|(i, _)| *i != 2) {
+            let live = node.coord.live.values().next().unwrap();
+            assert!(live.session.excluded().contains(&2), "node {i}: a new session leaves it out");
+        }
+        run_steps(&mut nodes, &all, 20);
+        for (i, node) in nodes.iter().enumerate().filter(|(i, _)| *i != 2) {
+            assert_eq!(node.completions.borrow().len(), 1, "node {i} completed");
+        }
     }
 }

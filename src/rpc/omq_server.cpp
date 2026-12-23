@@ -683,12 +683,17 @@ void omq_rpc::on_bridge_slash_report(oxenmq::Message& m)
   // One data part: the JSON report the off-chain signer produced, matching the
   // Rust `SignedSlashReport` wire shape:
   //
-  //   { "scheme": 1, "failing_check": 0, "accused_index": 3,
-  //     "epoch": 42, "height": 123456, "transcript_root": "<64 hex>",
+  //   { "version": 3, "scheme": 1, "failing_check": 4, "accused_index": 3,
+  //     "epoch": 42, "height": 123456, "round_height": 0, "transcript_root": "<64 hex>",
+  //     "evidence_kind": 1, "evidence": "<hex>",
   //     "accusers": [ { "voter_index": 0, "signature": "<128 hex>" }, ... ] }
   //
-  // The daemon does not construct the transaction (it cannot pay a fee); it
-  // verifies the evidence and hands back `slash_hex` for the operator wallet.
+  // `evidence_kind` / `evidence` only in version 3; `round_height` only in versions 2 and 3.
+  // The daemon does not construct the transaction (it cannot pay a fee); it verifies the
+  // report exactly as consensus will (and the per-epoch cap for the next block) and hands
+  // back `slash_hex` for the operator wallet. A report about a member already slashed is
+  // refused with a reason containing "is already slashed (idempotent)": the signer treats
+  // that as done.
   if (m.data.size() != 1 || m.data[0].empty())
   {
     m.send_reply(OMQ_BAD_REQUEST, "bridge.slash_report: expected a single JSON data part");
@@ -712,8 +717,19 @@ void omq_rpc::on_bridge_slash_report(oxenmq::Message& m)
       m.send_reply(OMQ_BAD_REQUEST, "bridge.slash_report: transcript_root must be 32-byte hex");
       return;
     }
+    if (slash.version >= tx_extra_bridge_slash::EVIDENCE_VERSION)
+    {
+      slash.evidence_kind = req.at("evidence_kind").get<uint8_t>();
+      const auto hex = req.at("evidence").get<std::string>();
+      if (hex.size() > 2 * MAX_BRIDGE_SLASH_EVIDENCE || !oxenc::is_hex(hex))
+      {
+        m.send_reply(OMQ_BAD_REQUEST, "bridge.slash_report: evidence must be hex of at most 16 KiB");
+        return;
+      }
+      slash.evidence = oxenc::from_hex(hex);
+    }
 
-    for (const auto& a : req.at("accusers"))
+    for (const auto& a : req.value("accusers", nlohmann::json::array()))
     {
       bridge_slash_signature sig{};
       sig.voter_index = a.at("voter_index").get<uint16_t>();
@@ -731,32 +747,13 @@ void omq_rpc::on_bridge_slash_report(oxenmq::Message& m)
     return;
   }
 
-  const auto nettype = core_.get_nettype();
-  const uint64_t epoch_height = slash.epoch * cryptonote::bridge_epoch_blocks(nettype);
-
-  std::vector<crypto::public_key> members;
-  std::vector<crypto::ed25519_public_key> signer_keys;
-  size_t threshold = 0;
-  const auto& mnl = core_.get_master_node_list();
-  if (!(slash.version >= 2 ? mnl.get_bridge_round_committee(slash.round_height, members, signer_keys, threshold)
-                           : mnl.get_bridge_committee(epoch_height, members, signer_keys, threshold)))
-  {
-    m.send_reply(OMQ_BAD_REQUEST,
-                 "bridge.slash_report: no bridge committee for epoch " + std::to_string(slash.epoch));
-    return;
-  }
-
   // The same verification consensus will apply — reject here so a bad report never
   // reaches a wallet, let alone the mempool.
   std::string reason;
-  if (!cryptonote::verify_bridge_slash_evidence(slash, signer_keys, threshold, nettype, reason))
+  crypto::public_key accused{};
+  if (!core_.get_master_node_list().check_bridge_slash(slash, reason, &accused))
   {
     m.send_reply(OMQ_BAD_REQUEST, "bridge.slash_report: " + reason);
-    return;
-  }
-  if (slash.accused_index >= members.size())
-  {
-    m.send_reply(OMQ_BAD_REQUEST, "bridge.slash_report: accused index out of committee range");
     return;
   }
 
@@ -769,15 +766,15 @@ void omq_rpc::on_bridge_slash_report(oxenmq::Message& m)
 
   nlohmann::json resp{
       {"slash_hex", oxenc::to_hex(extra.begin(), extra.end())},
-      {"accused", tools::type_to_hex(members[slash.accused_index])},
+      {"accused", tools::type_to_hex(accused)},
       {"accused_index", slash.accused_index},
       {"epoch", slash.epoch},
       {"accusers", slash.accusers.size()},
-      {"threshold", threshold},
+      {"evidence_kind", slash.evidence_kind},
   };
-  MGINFO("Bridge slash report accepted for committee index "
-         << slash.accused_index << " (epoch " << slash.epoch << ", " << slash.accusers.size()
-         << " accusers)");
+  MGINFO("Bridge slash report accepted against committee index "
+         << slash.accused_index << " (epoch " << slash.epoch << ", check " << int(slash.failing_check)
+         << ", " << slash.accusers.size() << " accusers, evidence kind " << int(slash.evidence_kind) << ")");
   m.send_reply(OMQ_OK, resp.dump());
 }
 

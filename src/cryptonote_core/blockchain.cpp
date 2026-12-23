@@ -3508,6 +3508,16 @@ bool Blockchain::check_tx_inputs(transaction& tx, tx_verification_context &tvc, 
       tvc.m_verifivation_failed = true;
       return false;
     }
+    // A signer key belongs to one seat only (block processing refuses the registration too).
+    if (cryptonote::get_field_from_tx_extra(tx.extra, reg)
+        && m_master_node_list.bridge_signer_key_in_use(reg.signer_ed25519, reg.master_node_pubkey))
+    {
+      MERROR_VER("Bridge registration refused for tx " << get_transaction_hash(tx)
+                 << ": its signer key is already another seat's");
+      tvc.m_verbose_error = "the bridge signer key is already another seat's";
+      tvc.m_verifivation_failed = true;
+      return false;
+    }
   }
 
   // HF23 Phase F: a bridge slash report is authorised by *committee evidence*, not by
@@ -3521,26 +3531,14 @@ bool Blockchain::check_tx_inputs(transaction& tx, tx_verification_context &tvc, 
     tx_extra_bridge_slash slash{};
     if (cryptonote::get_field_from_tx_extra(tx.extra, slash))
     {
-      const uint64_t epoch_height = slash.epoch * bridge_epoch_blocks(m_nettype);
-      std::vector<crypto::public_key> members;
-      std::vector<crypto::ed25519_public_key> signer_keys;
-      size_t threshold = 0;
+      // Exactly what block processing checks (committee, the accused's key, evidence, the
+      // chain for a mint approval), plus the per-epoch cap for the next block, so a report
+      // that would be ignored never enters the pool.
       std::string slash_reason;
-      const bool recent = slash.version >= 2
-          || master_nodes::bridge_epoch_recent_enough(slash.epoch, m_db->height(), m_nettype, slash_reason);
-      const bool known = recent && (slash.version >= 2
-          ? m_master_node_list.get_bridge_round_committee(slash.round_height, members, signer_keys, threshold)
-          : m_master_node_list.get_bridge_committee(epoch_height, members, signer_keys, threshold));
-      if (!recent)
-        { /* reason set by the window check */ }
-      else if (!known)
-        slash_reason = "no bridge committee for epoch " + std::to_string(slash.epoch) + " (standby round "
-                       + std::to_string(slash.round_height) + ")";
-      else if (!cryptonote::verify_bridge_slash_evidence(slash, signer_keys, threshold, m_nettype, slash_reason))
-        { /* reason set by the verifier */ }
-      else if (slash.accused_index >= members.size())
-        slash_reason = "accused index out of committee range";
-
+      if (m_master_node_list.check_bridge_slash(slash, slash_reason))
+        slash_reason.clear();
+      else if (slash_reason.empty())
+        slash_reason = "invalid bridge slash report";
       if (!slash_reason.empty())
       {
         MERROR_VER("Bridge slash validation failed for tx " << get_transaction_hash(tx) << ": " << slash_reason);

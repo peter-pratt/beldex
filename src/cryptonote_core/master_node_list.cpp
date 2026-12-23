@@ -61,6 +61,9 @@ extern "C" {
 
 #include "pos.h"
 #include "master_node_list.h"
+
+static_assert(cryptonote::BRIDGE_SLASH_DEPOSIT_DEPTH >= 2 * master_nodes::REORG_SAFETY_BUFFER_BLOCKS_POST_HF12,
+              "a mint approval is judged only against a deposit twice as deep as the watchers' finality");
 #include "uptime_proof.h"
 #include "master_node_rules.h"
 #include "master_node_swarm.h"
@@ -246,6 +249,8 @@ namespace master_nodes
                                               size_t &threshold,
                                               bool include_old) const
   {
+    // Consensus callers keep the default (false): never the optional quorum history, which only
+    // some nodes keep. Only informational lookups may pass true.
     auto q = get_quorum(quorum_type::bridge, epoch_height, include_old);
     if (!q || q->validators.empty())
       return false;
@@ -2326,6 +2331,97 @@ namespace master_nodes
     return m_state.bridge_active_seat_count() < cryptonote::BRIDGE_SEAT_CAP;
   }
 
+  bool master_node_list::bridge_signer_key_in_use(const crypto::ed25519_public_key &key, const crypto::public_key &except) const
+  {
+    std::lock_guard lock(m_mn_mutex);
+    return m_state.bridge_signer_key_in_use(key, except);
+  }
+
+  bool master_node_list::state_t::bridge_signer_key_in_use(const crypto::ed25519_public_key &key,
+                                                           const crypto::public_key &except) const
+  {
+    for (const auto &[pk, info] : master_nodes_infos)
+      if (pk != except && info->bridge_seat.registered && info->bridge_seat.signer_ed25519 == key)
+        return true;
+    return false;
+  }
+
+  // A deposit as the chain holds it: the transaction and its block, and whether output
+  // `output_index` is a native-asset gateway output to THE bridge gateway (`bridge_gateway`).
+  // Read from the pruned transaction (the outputs are in it), so a pruned node judges a mint
+  // approval exactly as a full node does.
+  static cryptonote::bridge_deposit resolve_bridge_deposit(const cryptonote::BlockchainDB &db,
+                                                           const std::optional<crypto::public_key> &bridge_gateway,
+                                                           const crypto::hash &txid, uint32_t output_index)
+  {
+    cryptonote::bridge_deposit d{};
+    // Without a tracked bridge gateway there is nothing a deposit could be checked against:
+    // never judged (a found deposit would otherwise always look contradicted).
+    if (!bridge_gateway)
+      return d;
+    const auto heights = db.get_tx_block_heights({txid});
+    if (heights.empty() || heights[0] == std::numeric_limits<uint64_t>::max())
+      return d;
+    cryptonote::transaction tx;
+    if (!db.get_pruned_tx(txid, tx))
+      return d;
+    d.found  = true;
+    d.height = heights[0];
+    if (output_index < tx.vout.size())
+      if (const auto *g = std::get_if<cryptonote::tx_out_gateway>(&tx.vout[output_index].target))
+        if (g->gateway_addr == *bridge_gateway && g->asset_id == crypto::null_aid)
+        {
+          d.to_bridge_gateway = true;
+          d.amount            = g->amount;
+        }
+    return d;
+  }
+
+  static cryptonote::bridge_mint_view bridge_mint_view_of(const cryptonote::BlockchainDB &db,
+                                                          const std::vector<bridge_gateway_owner> &owners,
+                                                          uint64_t chain_height)
+  {
+    std::optional<crypto::public_key> gw;
+    if (!owners.empty())
+      gw = owners.front().gateway_id;
+    cryptonote::bridge_mint_view mint;
+    mint.chain_height = chain_height;
+    mint.resolve = [&db, gw](const crypto::hash &txid, uint32_t idx) { return resolve_bridge_deposit(db, gw, txid, idx); };
+    return mint;
+  }
+
+  bool master_node_list::check_bridge_slash(const cryptonote::tx_extra_bridge_slash &slash, std::string &reason,
+                                            crypto::public_key *accused_out) const
+  {
+    std::lock_guard lock(m_mn_mutex);
+    const auto nettype = m_blockchain.nettype();
+    const bridge_committee_resolver resolve = [this](uint64_t epoch_height, std::vector<crypto::public_key> &members,
+                                                     std::vector<crypto::ed25519_public_key> &signer_keys, size_t &threshold) {
+      return get_bridge_committee(epoch_height, members, signer_keys, threshold);
+    };
+    // Judged as the next block would judge it: against the chain as it stands.
+    const uint64_t next_height = m_blockchain.get_current_blockchain_height();
+    const auto mint = bridge_mint_view_of(m_blockchain.get_db(), m_state.bridge_gateway_owners, next_height);
+    crypto::public_key accused{};
+    if (!m_state.check_bridge_slash(slash, nettype, resolve, &mint, accused, reason))
+      return false;
+    if (accused_out)
+      *accused_out = accused;
+    if (!m_state.check_bridge_slash_cap(nettype, next_height))
+    {
+      reason = "the bridge epoch's slash is already used; the report can land in the next epoch";
+      return false;
+    }
+    return true;
+  }
+
+  uint64_t master_node_list::bridge_slashes_this_epoch() const
+  {
+    std::lock_guard lock(m_mn_mutex);
+    const uint64_t epoch = m_blockchain.get_current_blockchain_height() / cryptonote::bridge_epoch_blocks(m_blockchain.nettype());
+    return m_state.bridge_slash_epoch == epoch ? m_state.bridge_slash_count : 0;
+  }
+
   // Message the operating masternode key signs to authorize a bridge
   // registration and bind the bridge-signer (TSS transport) identity:
   //   H("BRIDGE_REGISTER_V1" || master_node_pubkey || signer_ed25519 || expiration_timestamp).
@@ -2386,6 +2482,15 @@ namespace master_nodes
     if (!crypto::check_signature(msg, reg.master_node_pubkey, reg.signature))
     {
       LOG_PRINT_L1("Bridge reg TX: bad master-node signature for " << reg.master_node_pubkey);
+      return false;
+    }
+
+    // A signer key belongs to one seat only: a slash report names a committee index, and the
+    // messages it holds are checked against that member's key, so two seats with one key
+    // could each disown what the key signed.
+    if (bridge_signer_key_in_use(reg.signer_ed25519, reg.master_node_pubkey))
+    {
+      LOG_PRINT_L1("Bridge reg TX: signer key " << tools::type_to_hex(reg.signer_ed25519) << " is already another seat's");
       return false;
     }
 
@@ -2641,14 +2746,26 @@ namespace master_nodes
                                                                  uint64_t block_height)
   {
     const auto &bs = info.bridge_seat;
-    const uint64_t unlock_height = block_height + cryptonote::bridge_bond_unlock_blocks(nettype);
-    // A seat that may still hold a share of a live key: a seated one that never asked to
-    // leave (baseline taken now, as at an unbond request), or one that asked and is still
-    // serving (its request-time baseline). A queued seat, or one already unseated because
-    // its key was retired, holds nothing live and stays on the window alone.
+    constexpr uint64_t never = std::numeric_limits<uint64_t>::max();
+    // A slashed seat's bond stays burned: leaving must never turn it back into one that
+    // unlocks.
+    const bool forfeited = bs.is_forfeited();
+    // A seat that holds or held a share of a key: it stays answerable for what it signed
+    // until the window has passed, so its bond is held as a departed bond (and its signer key
+    // kept), even if no key it held is still live.
+    const bool held_key = forfeited || bs.seated || !bs.serving_key_epoch.empty();
+    const uint64_t unlock_height = forfeited ? never : block_height + cryptonote::bridge_bond_unlock_blocks(nettype);
+    // The chains whose keys it may still hold a share of: a seated one that never asked to
+    // leave (baseline taken now, as at an unbond request), one that asked and is still
+    // serving or waiting (its request-time baseline). Its bond waits for those to rotate.
     std::vector<bridge_chain_epoch> baseline;
-    if (bs.seated)
-      baseline = bs.requested_unbond_height != 0 ? bs.serving_key_epoch : bridge_exit_baseline(nettype);
+    if (!forfeited)
+    {
+      if (bs.seated && bs.requested_unbond_height == 0)
+        baseline = bridge_exit_baseline(nettype);
+      else
+        baseline = bs.serving_key_epoch;
+    }
 
     bridge_departed_bond departed{};
     for (const auto &contribution : bs.bond_contributions)
@@ -2656,20 +2773,26 @@ namespace master_nodes
       key_image_blacklist.emplace_back();
       key_image_blacklist_entry &entry = key_image_blacklist.back();
       entry.key_image                  = contribution.key_image;
-      entry.unlock_height              = baseline.empty() ? unlock_height : std::numeric_limits<uint64_t>::max();
+      entry.unlock_height              = (forfeited || !baseline.empty()) ? never : unlock_height;
       entry.amount                     = contribution.amount;
       departed.key_images.push_back(contribution.key_image);
     }
-    if (baseline.empty())
-      return;
+    if (!held_key)
+      return; // a queued seat that never held a key: the unlock window alone
     departed.master_node       = pubkey;
     departed.serving_key_epoch = std::move(baseline);
     departed.unlock_height     = unlock_height;
+    // The seat, kept with its bond: a report about a committee it sat in is checked against
+    // its key and forfeits this bond only, not one a later seat of the node posts.
+    bridge_departed_signers.push_back(
+        bridge_departed_signer{pubkey, bs.signer_ed25519, bs.registration_height, departed.key_images});
     bridge_departed_bonds.push_back(std::move(departed));
-    MGINFO("Bridge bond of deregistered master node " << pubkey
-           << " held until its keys are retired and height " << unlock_height);
+    if (forfeited)
+      MGINFO("Forfeited bridge bond of departed master node " << pubkey << " stays locked");
+    else
+      MGINFO("Bridge bond of departed master node " << pubkey
+             << " held until its keys are retired and height " << unlock_height);
   }
-
 
   // Who runs master node `pk`, for counting committee overlap by operator: its operator address,
   // or, for a node no longer registered or registered without one, the node itself.
@@ -2725,10 +2848,173 @@ namespace master_nodes
     return keys;
   }
 
+  crypto::ed25519_public_key master_node_list::state_t::bridge_accused_signer_key(const crypto::public_key &accused,
+                                                                                 uint64_t committee_height) const
+  {
+    auto it = master_nodes_infos.find(accused);
+    if (it != master_nodes_infos.end() && it->second->bridge_seat.registered
+        && it->second->bridge_seat.registration_height <= committee_height)
+      return it->second->bridge_seat.is_forfeited() ? crypto::ed25519_public_key::null()
+                                                    : it->second->bridge_seat.signer_ed25519;
+    // The seat that sat in that committee, while its own bond is held.
+    const bridge_departed_signer *seat = bridge_departed_seat(accused, committee_height);
+    if (!seat)
+      return crypto::ed25519_public_key::null();
+    const bool held = std::any_of(bridge_departed_bonds.begin(), bridge_departed_bonds.end(), [&](const auto &b) {
+      return !b.is_forfeited() && bridge_bond_of_seat(b, accused, seat);
+    });
+    return held ? seat->signer_ed25519 : crypto::ed25519_public_key::null();
+  }
+
+  crypto::ed25519_public_key master_node_list::state_t::bridge_member_signer_key(const crypto::public_key &pk,
+                                                                                uint64_t committee_height) const
+  {
+    auto it = master_nodes_infos.find(pk);
+    if (it != master_nodes_infos.end() && it->second->bridge_seat.registered
+        && it->second->bridge_seat.registration_height <= committee_height)
+      return it->second->bridge_seat.signer_ed25519;
+    const bridge_departed_signer *seat = bridge_departed_seat(pk, committee_height);
+    return seat ? seat->signer_ed25519 : crypto::ed25519_public_key::null();
+  }
+
+  const bridge_departed_signer *master_node_list::state_t::bridge_departed_seat(const crypto::public_key &accused,
+                                                                                uint64_t committee_height) const
+  {
+    // A node holds one seat at a time, so the seat in a committee is the latest it registered
+    // by the committee's height. (A seat kept without its height counts as registered at 0.)
+    const bridge_departed_signer *seat = nullptr;
+    for (const auto &d : bridge_departed_signers)
+      if (d.master_node == accused && d.registration_height <= committee_height
+          && (!seat || d.registration_height >= seat->registration_height))
+        seat = &d;
+    return seat;
+  }
+
+  bool master_node_list::state_t::bridge_bond_of_seat(const bridge_departed_bond &b, const crypto::public_key &accused,
+                                                      const bridge_departed_signer *seat) const
+  {
+    if (b.master_node != accused)
+      return false;
+    auto posted_by = [&b](const bridge_departed_signer &d) {
+      return std::any_of(d.key_images.begin(), d.key_images.end(), [&b](const crypto::key_image &ki) {
+        return std::find(b.key_images.begin(), b.key_images.end(), ki) != b.key_images.end();
+      });
+    };
+    if (seat && !seat->key_images.empty())
+      return posted_by(*seat);
+    // No seat recorded with its bond: the bonds of the node that no recorded seat claims.
+    return std::none_of(bridge_departed_signers.begin(), bridge_departed_signers.end(), [&](const bridge_departed_signer &d) {
+      return d.master_node == accused && posted_by(d);
+    });
+  }
+
+  std::vector<cryptonote::bridge_committee_key> master_node_list::state_t::bridge_committee_keys(uint64_t epoch,
+                                                                                                 uint64_t round_height) const
+  {
+    std::vector<cryptonote::bridge_committee_key> keys;
+    for (const auto &r : bridge_key_attestations)
+      if (r.attested_height != 0 && (round_height ? r.round_height == round_height : (r.round_height == 0 && r.epoch == epoch)))
+        keys.push_back(cryptonote::bridge_committee_key{r.pgw_vk, r.pevm_address});
+    return keys;
+  }
+
+  bool master_node_list::state_t::check_bridge_slash_cap(cryptonote::network_type nettype, uint64_t block_height) const
+  {
+    const uint64_t epoch = block_height / cryptonote::bridge_epoch_blocks(nettype);
+    return epoch != bridge_slash_epoch || bridge_slash_count < cryptonote::BRIDGE_SLASHES_PER_EPOCH;
+  }
+
+  void master_node_list::state_t::count_bridge_slash(cryptonote::network_type nettype, uint64_t block_height)
+  {
+    const uint64_t epoch = block_height / cryptonote::bridge_epoch_blocks(nettype);
+    if (epoch != bridge_slash_epoch)
+    {
+      bridge_slash_epoch = epoch;
+      bridge_slash_count = 0;
+    }
+    ++bridge_slash_count;
+  }
+
+  bool master_node_list::state_t::check_bridge_slash(const cryptonote::tx_extra_bridge_slash &op,
+                                                     cryptonote::network_type nettype,
+                                                     const bridge_committee_resolver &resolve_committee,
+                                                     const cryptonote::bridge_mint_view *mint,
+                                                     crypto::public_key &accused, std::string &reason) const
+  {
+    // The committee the report is about: an epoch's, or (round_height != 0) a standby
+    // round's. Slashing is judged against *that* committee, not the current one, so a report
+    // stays verifiable after the committee rotates.
+    const uint64_t epoch_height = op.epoch * cryptonote::bridge_epoch_blocks(nettype);
+    const uint64_t committee_height = op.round_height ? op.round_height : epoch_height;
+    std::vector<crypto::public_key> members;
+    std::vector<crypto::ed25519_public_key> signer_keys;
+    size_t threshold = 0;
+    const bool resolved = op.round_height
+        ? bridge_round_committee(op.round_height, nettype, members, signer_keys)
+        : (resolve_committee && resolve_committee(epoch_height, members, signer_keys, threshold));
+    if (op.round_height)
+      threshold = cryptonote::bridge_committee_threshold(nettype);
+    if (!resolved || members.empty() || members.size() != signer_keys.size())
+    {
+      reason = "no bridge committee for epoch " + std::to_string(op.epoch) + " (standby round "
+               + std::to_string(op.round_height) + ")";
+      return false;
+    }
+    if (op.accused_index >= members.size())
+    {
+      reason = "accused index out of committee range";
+      return false;
+    }
+    accused = members[op.accused_index];
+
+    // The bond that answers: the seat, if it already existed when the committee was selected;
+    // else a bond held since the member left. A member that left and registered again does
+    // not answer with its new bond for a fault of its old seat.
+    auto it = master_nodes_infos.find(accused);
+    if (it != master_nodes_infos.end() && it->second->bridge_seat.registered
+        && it->second->bridge_seat.registration_height <= committee_height)
+    {
+      if (it->second->bridge_seat.is_forfeited())
+      {
+        reason = "master node " + tools::type_to_hex(accused) + " is already slashed (idempotent)";
+        return false;
+      }
+    }
+    else
+    {
+      // Only the bond of the seat that sat in that committee: not one a later seat posted.
+      const bridge_departed_signer *seat = bridge_departed_seat(accused, committee_height);
+      bool held = false, forfeited = false;
+      for (const auto &b : bridge_departed_bonds)
+        if (bridge_bond_of_seat(b, accused, seat))
+          (b.is_forfeited() ? forfeited : held) = true;
+      if (!held)
+      {
+        reason = forfeited ? "master node " + tools::type_to_hex(accused) + " is already slashed (idempotent)"
+                           : "master node " + tools::type_to_hex(accused) + " holds no bridge bond to slash";
+        return false;
+      }
+    }
+
+    // A mint approval (R10a) is proven by the accused's approval and the proposal it names,
+    // and counts no accusers: the proposal is checked against the key its sender held in that
+    // committee, even if that member has left or been slashed since (the current-state key the
+    // resolver gives is all-zero then, and the report could never land).
+    if (op.version >= cryptonote::tx_extra_bridge_slash::EVIDENCE_VERSION
+        && op.evidence_kind == cryptonote::bridge_slash_evidence_kind::mint_approval)
+      for (size_t i = 0; i < members.size(); ++i)
+        signer_keys[i] = bridge_member_signer_key(members[i], committee_height);
+    // Its own messages are checked against the key it held for that committee.
+    signer_keys[op.accused_index] = bridge_accused_signer_key(accused, committee_height);
+    const auto keys = bridge_committee_keys(op.epoch, op.round_height);
+    return cryptonote::verify_bridge_slash_evidence(op, signer_keys, threshold, nettype, reason, &keys, mint);
+  }
+
   bool master_node_list::state_t::process_bridge_slash_tx(cryptonote::network_type nettype,
                                                           const cryptonote::block &block,
                                                           const cryptonote::transaction &tx,
-                                                          const bridge_committee_resolver &resolve_committee)
+                                                          const bridge_committee_resolver &resolve_committee,
+                                                          const cryptonote::bridge_mint_view *mint)
   {
     const uint64_t block_height = cryptonote::get_block_height(block);
     const auto hf_version       = block.major_version;
@@ -2739,84 +3025,61 @@ namespace master_nodes
     if (!cryptonote::get_field_from_tx_extra(tx.extra, op))
       return false;
 
-    if (!resolve_committee)
-    {
-      LOG_PRINT_L1("Bridge slash TX: no bridge committee resolver available");
-      return false;
-    }
-
-    // The committee in effect for the epoch the report is rooted in. Slashing is
-    // judged against *that* committee, not the current one, so a report stays
-    // verifiable after the committee rotates.
-    const uint64_t epoch_height = op.epoch * cryptonote::bridge_epoch_blocks(nettype);
-    std::vector<crypto::public_key> members;
-    std::vector<crypto::ed25519_public_key> signer_keys;
-    size_t threshold = 0;
-    // A report about a standby round's key is judged against that round's committee.
-    const bool resolved = op.version >= 2
-        ? bridge_round_committee(op.round_height, nettype, members, signer_keys)
-        : resolve_committee(epoch_height, members, signer_keys, threshold);
-    if (op.version >= 2)
-      threshold = cryptonote::bridge_committee_threshold(nettype);
-    if (!resolved || members.empty() || members.size() != signer_keys.size())
-    {
-      LOG_PRINT_L1("Bridge slash TX: no bridge committee for epoch " << op.epoch
-                   << " (height " << epoch_height << ", standby round " << op.round_height << ")");
-      return false;
-    }
-
-    // Transferable cryptographic evidence: >= t+1 distinct committee members signed
-    // this exact report. Acceptance does not depend on an honest-majority vote about
-    // facts, only on verifying these signatures (plan §10 F.2).
+    crypto::public_key accused{};
     std::string reason;
-    if (!cryptonote::verify_bridge_slash_evidence(op, signer_keys, threshold, nettype, reason))
+    if (!check_bridge_slash(op, nettype, resolve_committee, mint, accused, reason))
     {
-      LOG_PRINT_L1("Bridge slash TX: rejected evidence: " << reason);
+      LOG_PRINT_L1("Bridge slash TX: rejected: " << reason);
+      return false;
+    }
+    // At most BRIDGE_SLASHES_PER_EPOCH per bridge epoch: a valid report past it can land in
+    // the next epoch. Only an applied slash counts.
+    if (!check_bridge_slash_cap(nettype, block_height))
+    {
+      LOG_PRINT_L1("Bridge slash TX: this epoch's slash is already used; the report against "
+                   << accused << " can land in the next epoch");
       return false;
     }
 
-    if (op.accused_index >= members.size())
-    {
-      LOG_PRINT_L1("Bridge slash TX: accused index " << op.accused_index << " out of committee range");
-      return false;
-    }
-    const crypto::public_key &accused = members[op.accused_index];
-
+    const uint64_t committee_height = op.round_height ? op.round_height : op.epoch * cryptonote::bridge_epoch_blocks(nettype);
     auto iter = master_nodes_infos.find(accused);
-    if (iter == master_nodes_infos.end())
+    if (iter != master_nodes_infos.end() && iter->second->bridge_seat.registered
+        && iter->second->bridge_seat.registration_height <= committee_height)
     {
-      LOG_PRINT_L1("Bridge slash TX: unknown master node " << accused << " on height " << block_height);
-      return false;
+      // Forfeit: record an unbond that can never unlock. The seat stops being
+      // committee-eligible immediately (refresh_bridge_seats promotes the queue head
+      // into the freed seat), while the bond's key images stay blacklisted for as long
+      // as the seat is `registered` and `finalize_bridge_unbonds` can never reach
+      // UINT64_MAX — so the 100k bond is permanently unspendable, i.e. burned.
+      // DECIDED penalty scope (plan §10 F.3): the slashing target is the bridge bond
+      // *only*. The base masternode stake is deliberately untouched and the node is
+      // NOT deregistered as a masternode — a bridge seat is an opt-in duty, so the
+      // penalty is scoped to the bond that opts into it. Do not "upgrade" this to a
+      // state_change deregister without revisiting that decision.
+      auto &info = duplicate_info(iter->second);
+      info.bridge_seat.requested_unbond_height = block_height;
+      info.bridge_seat.bond_unlock_height      = std::numeric_limits<uint64_t>::max();
+      info.bridge_seat.seated                  = false;
     }
-    const master_node_info &curinfo = *iter->second;
-    if (!curinfo.bridge_seat.registered)
+    else
     {
-      LOG_PRINT_L1("Bridge slash TX: master node " << accused << " holds no bridge seat");
-      return false;
+      // It left: forfeit the bond held since from the seat that sat in that committee (never
+      // released, its key images never unlock). A later seat's bond does not answer.
+      const bridge_departed_signer *seat = bridge_departed_seat(accused, committee_height);
+      for (auto &b : bridge_departed_bonds)
+      {
+        if (b.is_forfeited() || !bridge_bond_of_seat(b, accused, seat))
+          continue;
+        b.unlock_height = std::numeric_limits<uint64_t>::max();
+        for (auto &e : key_image_blacklist)
+          if (std::find(b.key_images.begin(), b.key_images.end(), e.key_image) != b.key_images.end())
+            e.unlock_height = std::numeric_limits<uint64_t>::max();
+      }
     }
-    if (curinfo.bridge_seat.is_forfeited())
-    {
-      LOG_PRINT_L1("Bridge slash TX: master node " << accused << " is already slashed (idempotent)");
-      return false;
-    }
-
-    // Forfeit: record an unbond that can never unlock. The seat stops being
-    // committee-eligible immediately (refresh_bridge_seats promotes the queue head
-    // into the freed seat), while the bond's key images stay blacklisted for as long
-    // as the seat is `registered` and `finalize_bridge_unbonds` can never reach
-    // UINT64_MAX — so the 100k bond is permanently unspendable, i.e. burned.
-    // DECIDED penalty scope (plan §10 F.3): the slashing target is the bridge bond
-    // *only*. The base masternode stake is deliberately untouched and the node is
-    // NOT deregistered as a masternode — a bridge seat is an opt-in duty, so the
-    // penalty is scoped to the bond that opts into it. Do not "upgrade" this to a
-    // state_change deregister without revisiting that decision.
-    auto &info = duplicate_info(iter->second);
-    info.bridge_seat.requested_unbond_height = block_height;
-    info.bridge_seat.bond_unlock_height      = std::numeric_limits<uint64_t>::max();
-    info.bridge_seat.seated                  = false;
+    count_bridge_slash(nettype, block_height);
     MGINFO("Bridge slash: forfeited the bridge bond of master node "
            << accused << " (committee index " << op.accused_index << ", epoch " << op.epoch
-           << ") at height " << block_height);
+           << ", check " << int(op.failing_check) << ") at height " << block_height);
     return true;
   }
 
@@ -2883,9 +3146,12 @@ namespace master_nodes
     });
     if (it == bridge_key_attestations.end())
     {
-      // Bounded: drop the oldest record still collecting, else the oldest of all. Never the
-      // owner's or the named standby's: naming, new rounds and slashing all rest on those.
-      constexpr size_t MAX_RECORDS = 64;
+      // Bounded: drop the oldest record still collecting, else the oldest attested one whose
+      // committee is past the slashing window, else the oldest of all. Never the owner's or the
+      // named standby's: naming, new rounds and slashing all rest on those. An attested record
+      // within the window is what a slash report's key ids are checked against, so it goes
+      // last.
+      constexpr size_t MAX_RECORDS = 128;
       if (bridge_key_attestations.size() >= MAX_RECORDS)
       {
         const auto in_use = [&](const bridge_key_attestation_record &r) {
@@ -2893,8 +3159,14 @@ namespace master_nodes
                   && bridge_owner_hash(cryptonote::gateway_owner_key_v{r.pgw_vk}) == bridge_gateway_owners.front().owner)
                  || (!bridge_standby_liveness.empty() && bridge_standby_liveness.front().standby == r.pgw_vk);
         };
+        const auto past_window = [&](const bridge_key_attestation_record &r) {
+          return r.committee_height(nettype) + cryptonote::bridge_slash_evidence_blocks(nettype) < block_height;
+        };
         auto old = std::find_if(bridge_key_attestations.begin(), bridge_key_attestations.end(),
                                 [&](const auto &r) { return r.attested_height == 0 && !in_use(r); });
+        if (old == bridge_key_attestations.end())
+          old = std::find_if(bridge_key_attestations.begin(), bridge_key_attestations.end(),
+                             [&](const auto &r) { return past_window(r) && !in_use(r); });
         if (old == bridge_key_attestations.end())
           old = std::find_if(bridge_key_attestations.begin(), bridge_key_attestations.end(),
                              [&](const auto &r) { return !in_use(r); });
@@ -3934,6 +4206,23 @@ namespace master_nodes
       MGINFO("Bridge bond of deregistered master node " << it->master_node << " released at height " << block_height);
       it = bridge_departed_bonds.erase(it);
     }
+    // A departed seat is kept while its bond is held (forfeited ones included: they never leave
+    // the list); one kept without its bond's key images, while any bond of its node is.
+    bridge_departed_signers.erase(
+        std::remove_if(bridge_departed_signers.begin(), bridge_departed_signers.end(),
+                       [&](const bridge_departed_signer &d) {
+                         return std::none_of(bridge_departed_bonds.begin(), bridge_departed_bonds.end(),
+                                             [&](const bridge_departed_bond &b) {
+                                               if (b.master_node != d.master_node)
+                                                 return false;
+                                               if (d.key_images.empty())
+                                                 return true;
+                                               return std::any_of(d.key_images.begin(), d.key_images.end(), [&b](const auto &ki) {
+                                                 return std::find(b.key_images.begin(), b.key_images.end(), ki) != b.key_images.end();
+                                               });
+                                             });
+                       }),
+        bridge_departed_signers.end());
   }
 
   void master_node_list::state_t::refresh_bridge_seats()
@@ -4042,6 +4331,10 @@ namespace master_nodes
         else                                   LOG_PRINT_L1("Master node expired: " << pubkey << " at block height: " << block_height);
 
         need_swarm_update += i->second->is_active();
+        // A node leaving by expiry is held exactly like one deregistered: its bridge bond
+        // stays answerable for the window (and a forfeited one stays burned).
+        if (block.major_version >= hf::hf23_bridge && i->second->bridge_seat.registered)
+          hold_bridge_bond_on_deregister(nettype, pubkey, *i->second, block_height);
         master_nodes_infos.erase(i);
       }
     }
@@ -4152,7 +4445,10 @@ namespace master_nodes
         else if (cryptonote::get_field_from_tx_extra(tx.extra, rot_ack))
           process_bridge_rotation_ack_tx(nettype, block, tx, resolve_bridge_committee);
         else if (cryptonote::get_field_from_tx_extra(tx.extra, slash))
-          process_bridge_slash_tx(nettype, block, tx, resolve_bridge_committee);
+        {
+          const auto mint = bridge_mint_view_of(db, bridge_gateway_owners, block_height);
+          process_bridge_slash_tx(nettype, block, tx, resolve_bridge_committee, &mint);
+        }
         else if (cryptonote::get_field_from_tx_extra(tx.extra, unbond))
           process_bridge_unbond_tx(nettype, block, tx);
         else if (cryptonote::get_field_from_tx_extra(tx.extra, absence))
@@ -4271,7 +4567,9 @@ namespace master_nodes
       // needed by the states that follow one.
       if (hf_version >= hf::hf23_bridge)
       {
-        const uint64_t keep = BRIDGE_COMMITTEE_HISTORY_EPOCHS * cryptonote::bridge_epoch_blocks(m_blockchain.nettype());
+        // As long as a fault stays slashable, and one epoch more: a report about the last
+        // committee of the window still needs that committee.
+        const uint64_t keep = bridge_committee_retention_blocks(m_blockchain.nettype());
         const uint64_t oldest = cull_height > keep ? cull_height - keep : 0;
         for (auto it = m_transient.state_archive.begin(); it != m_transient.state_archive.end() && it->height < oldest;)
         {
@@ -4797,6 +5095,9 @@ namespace master_nodes
       result.bridge_standby_round_checkins.push_back(bridge_standby_round_checkin_set{r.round_height, r.checked_in});
     result.bridge_standby_missed_checkins = state.bridge_standby_missed_checkins;
     result.bridge_pauses = state.bridge_pauses;
+    result.bridge_slash_epoch = state.bridge_slash_epoch;
+    result.bridge_slash_count = state.bridge_slash_count;
+    result.bridge_departed_signers = state.bridge_departed_signers;
     return result;
   }
 
@@ -5448,6 +5749,9 @@ namespace master_nodes
   , bridge_standby_rounds{std::move(state.bridge_standby_rounds)}
   , bridge_standby_missed_checkins{std::move(state.bridge_standby_missed_checkins)}
   , bridge_pauses{std::move(state.bridge_pauses)}
+  , bridge_slash_epoch{state.bridge_slash_epoch}
+  , bridge_slash_count{state.bridge_slash_count}
+  , bridge_departed_signers{std::move(state.bridge_departed_signers)}
   , mn_list{mnl}
   {
     if (!mn_list)

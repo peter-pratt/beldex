@@ -138,6 +138,11 @@ int main(int argc, char* argv[])
     GENERATE_AND_PLAY(beldex_gateway_update_wrong_key);
     GENERATE_AND_PLAY(beldex_gateway_freeze_pre_hf23);
     GENERATE_AND_PLAY(beldex_gateway_register_reorg);
+    GENERATE_AND_PLAY(beldex_bridge_seats_form_a_committee);
+    GENERATE_AND_PLAY(beldex_bridge_slash_attested);
+    GENERATE_AND_PLAY(beldex_bridge_slash_too_few_accusers);
+    GENERATE_AND_PLAY(beldex_bridge_slash_conflicting_frames);
+    GENERATE_AND_PLAY(beldex_bridge_slashed_node_expires_bond_stays_locked);
     GENERATE_AND_PLAY(beldex_master_nodes_alt_quorums);
     GENERATE_AND_PLAY(beldex_master_nodes_checkpoint_quorum_size);
     GENERATE_AND_PLAY(beldex_master_nodes_gen_nodes);

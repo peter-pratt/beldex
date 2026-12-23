@@ -78,6 +78,18 @@ pub mod watch;
 pub mod wire;
 pub mod wire_auth;
 
+/// **Slashing safeguards and evidence** (bridge/docs/V2/spec, guide 7.1-7.7), std-only:
+/// the slashing-protection record and share lock ([`protection`]), duplicate-instance
+/// detection ([`instance`]), the signed-frame store ([`evidence`]) and the equivocation
+/// detector ([`detect`]).
+pub mod protection;
+pub mod instance;
+pub mod evidence;
+pub mod detect;
+pub mod slash_policy;
+#[cfg(any(test, feature = "fault-injection"))]
+pub mod fault;
+
 /// **Autonomy** — the duty orchestrator that turns finalized watcher events into
 /// deduplicated, lifecycle-tracked committee work items (mints/releases) and feeds them to
 /// the session engine, then to submission. The safety-critical bookkeeping (dedup, no
@@ -257,6 +269,13 @@ pub mod frost_roast;
 /// verifies before a `state_change` deregister + bond forfeit.
 #[cfg(feature = "tss-integration")]
 pub mod slash;
+#[cfg(feature = "tss-integration")]
+pub mod accuse;
+/// Pevm key-generation and aux-info blame proofs (slashing R5a).
+#[cfg(feature = "tss-integration")]
+pub mod pevm_blame;
+#[cfg(feature = "tss-integration")]
+pub mod slash_service;
 
 /// **H.6.3** rotation-ack attestation (signer side): the observing committee co-signs a
 /// genesis-bound [`rotation_ack::RotationAck`] (`chain_id`, `key_epoch`, `new_signer`)

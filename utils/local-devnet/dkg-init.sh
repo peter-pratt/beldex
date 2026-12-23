@@ -93,6 +93,14 @@ if [ "${1:-}" = "--auto" ]; then
     [ -S "$sock" ] && [ -f "$key" ] || continue
     share_key_ready "$SOCKBASE/${d}devnet" "$SOCKBASE/${d}devnet/shares" || exit 1
     ANY32=$(printf '11%.0s' {1..32})
+    # Slashing drills (slash-env.sh), as in serve-live.sh: the fault goes to the node named in
+    # FAULT_DIR only, and every other node gets it empty.
+    fault=""
+    if [ -n "${FAULT_DIR:-}" ] && [ "${d%/}" = "${FAULT_DIR%/}" ]; then
+      fault="${FAULT:-}"
+      if [ -n "$fault" ]; then echo "!! ${d%/}: FAULT INJECTION ($fault) in key generation: this node will be slashed"; fi
+    fi
+    BRIDGE_SIGNER_FAULT="$fault" \
     BRIDGE_SIGNER_SHARE_KEY_FILE="$SHARE_KEY_FILE" \
     BRIDGE_SIGNER_BELDEXD_RPC_URL="http://127.0.0.1:19191" \
     BRIDGE_SIGNER_OXENMQ_ENDPOINT="ipc://$sock" \
@@ -107,6 +115,7 @@ if [ "${1:-}" = "--auto" ]; then
     BRIDGE_SIGNER_SHARE_DIR="$SOCKBASE/${d}devnet/shares" \
     BRIDGE_SIGNER_EVM_CHAINS="$EVM_CHAINS" BRIDGE_SIGNER_GENESIS_HASH="$GENESIS" \
     BRIDGE_SIGNER_ACK_WALLET_RPC="${ACK_WALLET_RPC:-}" \
+    BRIDGE_SIGNER_WIRE_V2="${BRIDGE_SIGNER_WIRE_V2:-}" BRIDGE_SIGNER_SLASH_MODE="${SLASH_MODE:-}" BRIDGE_SIGNER_SLASH_REASONS="${SLASH_REASONS:-}" \
     BRIDGE_SIGNER_STATUS_LISTEN="127.0.0.1:$(( 31000 + nport - 19000 ))" \
     BRIDGE_SIGNER_MINT_BUS_ENDPOINT="ipc://$SOCKBASE/beldex-127.0.0.1-19191/devnet/beldexd.sock,ipc://$SOCKBASE/beldex-127.0.0.1-19205/devnet/beldexd.sock" \
       nohup "$SIGNER" dkg-auto >> "dkg-auto-${d%/}.log" 2>&1 &
@@ -162,6 +171,8 @@ for d in beldex-127.0.0.1-*/; do
   BRIDGE_SIGNER_DKG_TIMEOUT_SECS="$TIMEOUT" \
   BRIDGE_SIGNER_DKG_KEYGEN="${BRIDGE_SIGNER_DKG_KEYGEN:-0}" \
   BRIDGE_SIGNER_SHARE_DIR="$SOCKBASE/${d}devnet/shares" \
+  BRIDGE_SIGNER_GENESIS_HASH="${BRIDGE_SIGNER_GENESIS_HASH:-}" BRIDGE_SIGNER_ACK_WALLET_RPC="${ACK_WALLET_RPC:-}" \
+  BRIDGE_SIGNER_WIRE_V2="${BRIDGE_SIGNER_WIRE_V2:-}" BRIDGE_SIGNER_SLASH_MODE="${SLASH_MODE:-}" BRIDGE_SIGNER_SLASH_REASONS="${SLASH_REASONS:-}" \
     "$SIGNER" dkg > "dkg-${d%/}.log" 2>&1 &
   PIDS="$PIDS $!"
 done

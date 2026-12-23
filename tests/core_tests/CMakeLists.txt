@@ -39,6 +39,7 @@ add_executable(core_tests
   integer_overflow.cpp
   beldex_tests.cpp
   gateway_tests.cpp
+  bridge_tests.cpp
   multisig.cpp
   rct.cpp
   ring_signature_1.cpp

@@ -8512,7 +8512,10 @@ wallet2::bridge_slash_result wallet2::create_bridge_slash_tx(const std::string& 
     result.msg = tr("Invalid slash blob: could not decode a bridge slash report from it");
     return result;
   }
-  if (op.accusers.empty())
+  // A report proves its fault either by accusers' signatures or, from version 3, by the
+  // evidence it carries (two of the accused's own messages, or a mint approval the chain
+  // contradicts), which needs no accusers.
+  if (op.accusers.empty() && (op.version < cryptonote::tx_extra_bridge_slash::EVIDENCE_VERSION || op.evidence.empty()))
   {
     result.msg = tr("Invalid slash blob: the report carries no committee evidence");
     return result;

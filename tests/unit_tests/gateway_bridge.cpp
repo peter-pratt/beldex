@@ -43,6 +43,7 @@
 #include <optional>
 #include <unordered_set>
 #include <sodium/crypto_sign.h> // ed25519 keypair/sign for the slash-evidence test
+#include <sodium/crypto_hash_sha256.h> // a v3 slash report's transcript_root
 
 using namespace cryptonote;
 
@@ -536,7 +537,8 @@ namespace
   // epoch, signer keys come from the current state's infos, and a member that can no
   // longer be keyed gets a zero (small-order) ed25519 key.
   bool run_slash(master_node_list::state_t& cur, const committee_keys& c,
-                 const tx_extra_bridge_slash& slash, uint64_t block_height)
+                 const tx_extra_bridge_slash& slash, uint64_t block_height,
+                 const bridge_mint_view* mint = nullptr)
   {
     const uint64_t epoch_height = slash.epoch * cryptonote::bridge_epoch_blocks(NET_FC);
 
@@ -580,7 +582,7 @@ namespace
     tx.type = cryptonote::txtype::bridge_registration;
     add_bridge_slash_to_tx_extra(tx.extra, slash);
 
-    return cur.process_bridge_slash_tx(NET_FC, blk, tx, resolver);
+    return cur.process_bridge_slash_tx(NET_FC, blk, tx, resolver, mint);
   }
 
   size_t count_seated(const master_node_list::state_t& st)
@@ -4364,11 +4366,11 @@ TEST(GatewayStandbyRounds, the_record_cap_never_drops_the_owner_or_the_named_sta
   cur.bridge_key_attestations.push_back(attested(standby, 0, c.mn));
   const crypto::eddsa_public_key oldest_other = new_vk();
   cur.bridge_key_attestations.push_back(attested(oldest_other, 0, c.mn));
-  while (cur.bridge_key_attestations.size() < 64)
+  while (cur.bridge_key_attestations.size() < 128)
     cur.bridge_key_attestations.push_back(attested(new_vk(), 0, c.mn));
 
   ASSERT_TRUE(run_round_attestation(cur, sign_round_attestation(c, 0, 130, new_vk()), after_checkins(130)));
-  EXPECT_EQ(cur.bridge_key_attestations.size(), 64u);
+  EXPECT_EQ(cur.bridge_key_attestations.size(), 128u);
   EXPECT_TRUE(find_attested_bridge_key(cur.bridge_key_attestations, owner));
   EXPECT_TRUE(find_attested_bridge_key(cur.bridge_key_attestations, standby));
   EXPECT_FALSE(find_attested_bridge_key(cur.bridge_key_attestations, oldest_other)) << "the oldest of the rest goes";
@@ -4762,4 +4764,894 @@ TEST(GatewayBridgeAbsence, a_report_pauses_for_the_next_draw_and_a_resume_ends_i
   EXPECT_TRUE(run_resume());
   EXPECT_TRUE(cur.bridge_pauses.empty());
   EXPECT_FALSE(cur.bridge_paused(c.mn[1], 4 * E));
+}
+
+// --------------------------------------------------------------------------
+// Slashing on wire v2 evidence (bridge/docs/V2/spec, adapted to this tree: see
+// SLASH_PORT_LOG.md). The wire vectors are the signer's (wire_auth.rs v2_vectors).
+// --------------------------------------------------------------------------
+namespace
+{
+  void put_u32_le(std::string& s, uint32_t v)
+  {
+    for (int i = 0; i < 4; ++i) s.push_back(static_cast<char>((v >> (8 * i)) & 0xff));
+  }
+  void put_u64_le(std::string& s, uint64_t v)
+  {
+    for (int i = 0; i < 8; ++i) s.push_back(static_cast<char>((v >> (8 * i)) & 0xff));
+  }
+
+  std::string unhex(std::string_view h)
+  {
+    auto nib = [](char c) { return c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10; };
+    std::string out;
+    for (size_t i = 0; i + 1 < h.size(); i += 2)
+      out.push_back(static_cast<char>((nib(h[i]) << 4) | nib(h[i + 1])));
+    return out;
+  }
+  template <typename C>
+  std::string hexof(const C& c)
+  {
+    static const char* d = "0123456789abcdef";
+    std::string out;
+    for (unsigned char b : c) { out.push_back(d[b >> 4]); out.push_back(d[b & 15]); }
+    return out;
+  }
+
+  // A mesh message's canonical bytes, as the signer's WireMsg::encode writes them.
+  std::string wire_msg(uint8_t leg, uint64_t epoch, uint8_t payload_fill, uint32_t attempt, uint16_t from,
+                       uint8_t type, std::string_view body, bool length_prefixed)
+  {
+    std::string s(1, static_cast<char>(leg));
+    put_u64_le(s, epoch);
+    s.append(32, static_cast<char>(payload_fill));
+    put_u32_le(s, attempt);
+    s.push_back(static_cast<char>(from & 0xff));
+    s.push_back(static_cast<char>(from >> 8));
+    s.push_back(static_cast<char>(type));
+    if (length_prefixed) put_u32_le(s, static_cast<uint32_t>(body.size()));
+    s.append(body);
+    return s;
+  }
+
+  crypto::ed25519_signature sign_wire_v2(const crypto::ed25519_secret_key& sk, const crypto::hash& genesis,
+                                         const bridge_key_id& kid, std::string_view canonical)
+  {
+    std::string m = "BRIDGE_WIRE_V2";
+    m.append(genesis.data, 32);
+    m.append(reinterpret_cast<const char*>(kid.data()), kid.size());
+    m.append(canonical);
+    crypto::ed25519_signature sig;
+    crypto_sign_detached(sig.data, nullptr, reinterpret_cast<const unsigned char*>(m.data()), m.size(), sk.data);
+    return sig;
+  }
+
+  // The keys one committee generated and attested: Pgw a0…, Pevm b0….
+  bridge_committee_key attested_key()
+  {
+    bridge_committee_key k;
+    std::memset(k.pgw_vk.data, 0xa0, sizeof(k.pgw_vk.data));
+    std::memset(k.pevm_address.data, 0xb0, sizeof(k.pevm_address.data));
+    return k;
+  }
+  bridge_key_id pgw_key_id(const bridge_committee_key& k)
+  {
+    return bridge_wire_key_id(BRIDGE_LEG_PGW, {reinterpret_cast<const char*>(k.pgw_vk.data), sizeof(k.pgw_vk.data)});
+  }
+  bridge_key_id pevm_key_id(const bridge_committee_key& k)
+  {
+    return bridge_wire_key_id(BRIDGE_LEG_PEVM,
+                              {reinterpret_cast<const char*>(k.pevm_address.data), sizeof(k.pevm_address.data)});
+  }
+
+  void commit_to_evidence(tx_extra_bridge_slash& s)
+  {
+    crypto_hash_sha256(reinterpret_cast<unsigned char*>(s.transcript_root.data),
+                       reinterpret_cast<const unsigned char*>(s.evidence.data()), s.evidence.size());
+  }
+
+  // A version-3 report carrying `evidence`, committed to.
+  tx_extra_bridge_slash evidence_report(uint8_t kind, std::string evidence, uint8_t scheme, uint8_t check,
+                                        uint16_t accused, uint64_t epoch)
+  {
+    tx_extra_bridge_slash s{};
+    s.version = tx_extra_bridge_slash::EVIDENCE_VERSION;
+    s.scheme = scheme;
+    s.evidence_kind = kind;
+    s.failing_check = check;
+    s.accused_index = accused;
+    s.epoch = epoch;
+    s.height = 5000;
+    s.evidence = std::move(evidence);
+    commit_to_evidence(s);
+    return s;
+  }
+
+  // Two Pgw Proposes of one slot from `from`, of different bodies, signed for `kid` by `signer`.
+  std::string two_proposals(const committee_keys& c, uint16_t from, size_t signer, const bridge_key_id& kid,
+                            uint64_t epoch = 3, uint32_t attempt_b = 0)
+  {
+    const crypto::hash& g = bridge_chain_genesis(NET_FC);
+    const std::string a = wire_msg(BRIDGE_LEG_PGW, epoch, 0x44, 0, from, bridge_wire_type::propose, "release-a", true);
+    const std::string b = wire_msg(BRIDGE_LEG_PGW, epoch, 0x44, attempt_b, from, bridge_wire_type::propose, "release-b", true);
+    return encode_bridge_frame_list({{a, sign_wire_v2(c.ed_sec[signer], g, kid, a)},
+                                     {b, sign_wire_v2(c.ed_sec[signer], g, kid, b)}});
+  }
+
+  // A key attestation record for epoch `epoch`'s committee, attested.
+  bridge_key_attestation_record attested_record(const bridge_committee_key& k, uint64_t epoch, uint64_t attested = 1)
+  {
+    bridge_key_attestation_record r{};
+    r.pgw_vk = k.pgw_vk;
+    r.pevm_address = k.pevm_address;
+    r.epoch = epoch;
+    r.attested_height = attested;
+    return r;
+  }
+} // namespace
+
+// The signer's pinned v2 vectors verify here byte for byte: the same canonical encoding, key
+// id and signed bytes on both sides, or no frame a signer keeps could ever convict.
+TEST(GatewayBridgeWireV2, signer_vectors_verify)
+{
+  unsigned char seed[32];
+  std::memset(seed, 1, sizeof(seed));
+  crypto::ed25519_public_key pk;
+  crypto::ed25519_secret_key sk;
+  ASSERT_EQ(crypto_sign_seed_keypair(pk.data, sk.data, seed), 0);
+  EXPECT_EQ(hexof(pk.data), "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c");
+  crypto::hash genesis;
+  std::memset(genesis.data, 0x11, sizeof(genesis.data));
+
+  struct vec { uint8_t leg; std::string key; const char* key_id; const char* canonical; const char* sig; uint8_t type; uint8_t check; };
+  const vec vectors[] = {
+    {BRIDGE_LEG_PGW, std::string(32, '\xa0'), "a44f06458dd3b188",
+     "0107000000000000005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a020000000300085c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
+     "434c05241f3494a54cd94e227f7f1b322b4fd9a629fbf8ec0b1c2a4efd91a53991e6e4c2dd6603f59262823f0e1abcef777ab87f70004fec551f09995786b407",
+     bridge_wire_type::ack_for, 5},
+    {BRIDGE_LEG_PEVM, std::string(20, '\xb0'), "74b62607a67df548",
+     "000900000000000000333333333333333333333333333333333333333333333333333333333333333300000000010003050000000901020304",
+     "0742bde48f6a4d0bd54350ed07ef99600d3dfa63f9c6d0f97a72e0ff7e51abcee5cb47774958b2992f459a8e07692e0dd0966c93a48c89d24ff3b6ad15c1980b",
+     bridge_wire_type::round, 6},
+  };
+  for (const auto& v : vectors)
+  {
+    const bridge_key_id kid = bridge_wire_key_id(v.leg, v.key);
+    EXPECT_EQ(hexof(kid), v.key_id);
+    const std::string canonical = unhex(v.canonical);
+    bridge_wire_msg m;
+    ASSERT_TRUE(parse_bridge_wire_msg(canonical, m));
+    EXPECT_EQ(m.leg, v.leg);
+    EXPECT_EQ(m.type, v.type);
+    EXPECT_EQ(bridge_once_only_check(m), std::optional<uint8_t>{v.check});
+    crypto::ed25519_signature sig;
+    std::memcpy(sig.data, unhex(v.sig).data(), 64);
+    EXPECT_TRUE(verify_bridge_wire_v2(genesis, kid, canonical, sig, pk));
+
+    // Bound to the network, the key and the message.
+    crypto::hash other = genesis;
+    other.data[0] ^= 1;
+    EXPECT_FALSE(verify_bridge_wire_v2(other, kid, canonical, sig, pk));
+    EXPECT_FALSE(verify_bridge_wire_v2(genesis, BRIDGE_NO_KEY_ID, canonical, sig, pk));
+    std::string flipped = canonical;
+    flipped.back() ^= 1;
+    EXPECT_FALSE(verify_bridge_wire_v2(genesis, kid, flipped, sig, pk));
+    EXPECT_FALSE(verify_bridge_wire_v2(genesis, kid, canonical, sig, crypto::ed25519_public_key::null()));
+  }
+  const bridge_wire_msg ack = [&] { bridge_wire_msg m; parse_bridge_wire_msg(unhex(vectors[0].canonical), m); return m; }();
+  EXPECT_EQ(ack.epoch, 7u);
+  EXPECT_EQ(ack.attempt, 2u);
+  EXPECT_EQ(ack.from, 3u);
+  EXPECT_EQ(ack.body, std::string(32, '\x5c'));
+}
+
+// A message has one encoding: anything else is not evidence of anything.
+TEST(GatewayBridgeWireV2, parse_refuses_all_but_the_one_encoding)
+{
+  bridge_wire_msg m;
+  const std::string round = wire_msg(BRIDGE_LEG_PEVM, 9, 0x33, 0, 1, bridge_wire_type::round, "\x09\x01", true);
+  ASSERT_TRUE(parse_bridge_wire_msg(round, m));
+  EXPECT_FALSE(parse_bridge_wire_msg(round + std::string(1, '\0'), m)) << "a trailing byte";
+  EXPECT_FALSE(parse_bridge_wire_msg(round.substr(0, round.size() - 1), m)) << "a short body";
+  EXPECT_FALSE(parse_bridge_wire_msg(round.substr(0, 47), m)) << "a short header";
+
+  std::string bad_leg = round;
+  bad_leg[0] = 2;
+  EXPECT_FALSE(parse_bridge_wire_msg(bad_leg, m));
+  for (uint8_t t : {uint8_t{12}, uint8_t{13}, uint8_t{0xff}})
+  {
+    std::string bad_type = wire_msg(BRIDGE_LEG_PGW, 1, 0, 0, 0, t, "", false);
+    EXPECT_FALSE(parse_bridge_wire_msg(bad_type, m)) << "type " << int(t) << " (a Forward is never evidence)";
+  }
+
+  EXPECT_TRUE(parse_bridge_wire_msg(wire_msg(BRIDGE_LEG_PGW, 1, 0, 0, 0, bridge_wire_type::nack, "\x02", false), m));
+  EXPECT_FALSE(parse_bridge_wire_msg(wire_msg(BRIDGE_LEG_PGW, 1, 0, 0, 0, bridge_wire_type::nack, "\x03", false), m));
+  const std::string nonce(16, '\x07');
+  EXPECT_TRUE(parse_bridge_wire_msg(wire_msg(BRIDGE_LEG_PGW, 1, 0, 0, 0, bridge_wire_type::probe_answer, nonce + "\x01", false), m));
+  EXPECT_FALSE(parse_bridge_wire_msg(wire_msg(BRIDGE_LEG_PGW, 1, 0, 0, 0, bridge_wire_type::probe_answer, nonce + "\x02", false), m));
+  EXPECT_FALSE(parse_bridge_wire_msg(wire_msg(BRIDGE_LEG_PGW, 1, 0, 0, 0, bridge_wire_type::ack_for, std::string(31, 'x'), false), m));
+  EXPECT_TRUE(parse_bridge_wire_msg(wire_msg(BRIDGE_LEG_PGW, 1, 0, 0, 0, bridge_wire_type::ready, "", false), m));
+  EXPECT_FALSE(parse_bridge_wire_msg(wire_msg(BRIDGE_LEG_PGW, 1, 0, 0, 0, bridge_wire_type::ready, "x", false), m));
+
+  // A frame list round-trips, and a cut one is refused.
+  const std::vector<bridge_signed_frame> frames{{round, {}}, {"abc", {}}};
+  const std::string ev = encode_bridge_frame_list(frames);
+  std::vector<bridge_signed_frame> back;
+  ASSERT_TRUE(parse_bridge_frame_list(ev, back));
+  ASSERT_EQ(back.size(), 2u);
+  EXPECT_EQ(back[0].canonical, round);
+  EXPECT_EQ(back[1].canonical, "abc");
+  EXPECT_FALSE(parse_bridge_frame_list(ev.substr(0, ev.size() - 1), back));
+}
+
+// The once-only list (the signer's detect::once_only must be the same).
+TEST(GatewayBridgeWireV2, once_only_list)
+{
+  auto check = [](uint8_t leg, uint8_t type, std::string body) {
+    bridge_wire_msg m;
+    m.leg = leg;
+    m.type = type;
+    m.body = std::move(body);
+    return bridge_once_only_check(m);
+  };
+  using t = std::optional<uint8_t>;
+  EXPECT_EQ(check(BRIDGE_LEG_PGW, bridge_wire_type::propose, "p"), t{4});
+  EXPECT_EQ(check(BRIDGE_LEG_PEVM, bridge_wire_type::propose, "p"), t{4});
+  EXPECT_EQ(check(BRIDGE_LEG_PEVM, bridge_wire_type::ack_for, std::string(32, 'h')), t{5});
+  EXPECT_EQ(check(BRIDGE_LEG_PGW, bridge_wire_type::round, "\x01pkg"), t{1});
+  EXPECT_EQ(check(BRIDGE_LEG_PGW, bridge_wire_type::round, "\x03" "echo"), t{7});
+  EXPECT_EQ(check(BRIDGE_LEG_PEVM, bridge_wire_type::round, "\x09" "contribution"), t{6});
+  EXPECT_EQ(check(BRIDGE_LEG_PEVM, bridge_wire_type::round, "\x09"), std::nullopt) << "a key-generation HELLO";
+  EXPECT_EQ(check(BRIDGE_LEG_PGW, bridge_wire_type::round, "\x02share"), std::nullopt) << "round 2 is per-recipient";
+  EXPECT_EQ(check(BRIDGE_LEG_PEVM, bridge_wire_type::round, "\x01x"), std::nullopt);
+  EXPECT_EQ(check(BRIDGE_LEG_PGW, bridge_wire_type::round, "\x09x"), std::nullopt);
+  EXPECT_EQ(check(BRIDGE_LEG_PGW, bridge_wire_type::round, ""), std::nullopt);
+  EXPECT_EQ(check(BRIDGE_LEG_PGW, bridge_wire_type::ack, ""), std::nullopt);
+  EXPECT_EQ(check(BRIDGE_LEG_PGW, bridge_wire_type::signature, "s"), std::nullopt);
+}
+
+// A v3 report round-trips in tx extra, and an older one never carries evidence.
+TEST(GatewayBridgeSlashEvidence, report_v3_round_trips)
+{
+  tx_extra_bridge_slash s = evidence_report(bridge_slash_evidence_kind::frames, "some evidence", BRIDGE_LEG_PGW, 4, 2, 3);
+  s.round_height = 777;
+  transaction tx{};
+  ASSERT_TRUE(add_bridge_slash_to_tx_extra(tx.extra, s));
+  tx_extra_bridge_slash back{};
+  ASSERT_TRUE(get_field_from_tx_extra(tx.extra, back));
+  EXPECT_EQ(back.version, 3);
+  EXPECT_EQ(back.evidence_kind, bridge_slash_evidence_kind::frames);
+  EXPECT_EQ(back.evidence, "some evidence");
+  EXPECT_EQ(back.round_height, 777u);
+  EXPECT_EQ(back.transcript_root, s.transcript_root);
+
+  tx_extra_bridge_slash v2 = s;
+  v2.version = 2;
+  transaction tx2{};
+  ASSERT_TRUE(add_bridge_slash_to_tx_extra(tx2.extra, v2));
+  tx_extra_bridge_slash back2{};
+  ASSERT_TRUE(get_field_from_tx_extra(tx2.extra, back2));
+  EXPECT_TRUE(back2.evidence.empty());
+  EXPECT_EQ(back2.evidence_kind, 0);
+
+  // The v3 message is its own domain, and binds the kind and the standby round.
+  EXPECT_NE(bridge_slash_message(NET_FC, s), bridge_slash_message(NET_FC, v2));
+  tx_extra_bridge_slash other_kind = s;
+  other_kind.evidence_kind = bridge_slash_evidence_kind::bundle;
+  EXPECT_NE(bridge_slash_message(NET_FC, s), bridge_slash_message(NET_FC, other_kind));
+  tx_extra_bridge_slash other_round = s;
+  other_round.round_height = 778;
+  EXPECT_NE(bridge_slash_message(NET_FC, s), bridge_slash_message(NET_FC, other_round));
+}
+
+// Kind 1: two signed messages of one once-only slot convict their sender, with no vote.
+TEST(GatewayBridgeSlashEvidence, conflicting_frames_prove_and_nothing_else_does)
+{
+  const auto c = make_committee(cryptonote::bridge_committee_size(NET_FC));
+  const auto key = attested_key();
+  const std::vector<bridge_committee_key> keys{key};
+  const bridge_key_id kid = pgw_key_id(key);
+  const size_t T = cryptonote::bridge_committee_threshold(NET_FC);
+  constexpr uint16_t acc = 2;
+  std::string why;
+  auto verify = [&](const tx_extra_bridge_slash& s, const std::vector<bridge_committee_key>* k = nullptr) {
+    why.clear();
+    return verify_bridge_slash_evidence(s, c.ed_pub, T, NET_FC, why, k ? k : &keys);
+  };
+  auto report = [&](std::string ev, uint8_t check = 4, uint16_t accused = 2) {
+    return evidence_report(bridge_slash_evidence_kind::frames, std::move(ev), BRIDGE_LEG_PGW, check, accused, 3);
+  };
+
+  EXPECT_TRUE(verify(report(two_proposals(c, acc, acc, kid)))) << why;
+
+  // Not a conflict: one message twice, two slots, or a message that may differ.
+  {
+    const crypto::hash& g = bridge_chain_genesis(NET_FC);
+    const std::string a = wire_msg(BRIDGE_LEG_PGW, 3, 0x44, 0, acc, bridge_wire_type::propose, "release-a", true);
+    EXPECT_FALSE(verify(report(encode_bridge_frame_list({{a, sign_wire_v2(c.ed_sec[acc], g, kid, a)},
+                                                         {a, sign_wire_v2(c.ed_sec[acc], g, kid, a)}}))));
+    const std::string r1 = wire_msg(BRIDGE_LEG_PGW, 3, 0x44, 0, acc, bridge_wire_type::round, "\x02one", true);
+    const std::string r2 = wire_msg(BRIDGE_LEG_PGW, 3, 0x44, 0, acc, bridge_wire_type::round, "\x02two", true);
+    EXPECT_FALSE(verify(report(encode_bridge_frame_list({{r1, sign_wire_v2(c.ed_sec[acc], g, kid, r1)},
+                                                         {r2, sign_wire_v2(c.ed_sec[acc], g, kid, r2)}}))));
+  }
+  EXPECT_FALSE(verify(report(two_proposals(c, acc, acc, kid, 3, /*attempt_b=*/1)))) << "two attempts";
+
+  // Not the accused's: signed by another member, or under a key its committee never attested.
+  EXPECT_FALSE(verify(report(two_proposals(c, acc, 0, kid))));
+  bridge_committee_key stranger = key;
+  stranger.pgw_vk.data[0] ^= 1;
+  EXPECT_FALSE(verify(report(two_proposals(c, acc, acc, pgw_key_id(stranger)))));
+  EXPECT_FALSE(verify(report(two_proposals(c, acc, acc, BRIDGE_NO_KEY_ID)))) << "a Propose is never key generation's";
+  const std::vector<bridge_committee_key> none;
+  EXPECT_FALSE(verify(report(two_proposals(c, acc, acc, kid)), &none)) << "a committee with no attested key";
+  EXPECT_FALSE(verify(report(two_proposals(c, acc, acc, kid), 4, /*accused=*/1)));
+  EXPECT_FALSE(verify(report(two_proposals(c, acc, acc, kid), /*check=*/5)));
+
+  // The report commits to its evidence, needs no accusers, and stays within the size limit.
+  {
+    auto s = report(two_proposals(c, acc, acc, kid));
+    s.evidence.back() ^= 1;
+    EXPECT_FALSE(verify(s));
+    EXPECT_NE(why.find("commit"), std::string::npos) << why;
+  }
+  {
+    auto s = report(two_proposals(c, acc, acc, kid));
+    s.accusers.push_back(bridge_slash_signature{});
+    EXPECT_FALSE(verify(s));
+  }
+  {
+    auto s = report(two_proposals(c, acc, acc, kid) + std::string(MAX_BRIDGE_SLASH_EVIDENCE, '\0'));
+    EXPECT_FALSE(verify(s));
+  }
+  {
+    auto s = report(two_proposals(c, acc, acc, kid));
+    s.evidence_kind = 4;
+    EXPECT_FALSE(verify(s));
+    s = report(two_proposals(c, acc, acc, kid));
+    s.version = 4;
+    EXPECT_FALSE(verify(s));
+  }
+
+  // Key generation (R4 echo, check 7) has no key yet: signed for NO_KEY_ID, and that is enough.
+  {
+    const crypto::hash& g = bridge_chain_genesis(NET_FC);
+    const std::string e1 = wire_msg(BRIDGE_LEG_PGW, 3, 0x66, 0, acc, bridge_wire_type::round, "\x03" "echo-1", true);
+    const std::string e2 = wire_msg(BRIDGE_LEG_PGW, 3, 0x66, 0, acc, bridge_wire_type::round, "\x03" "echo-2", true);
+    auto s = report(encode_bridge_frame_list({{e1, sign_wire_v2(c.ed_sec[acc], g, BRIDGE_NO_KEY_ID, e1)},
+                                              {e2, sign_wire_v2(c.ed_sec[acc], g, BRIDGE_NO_KEY_ID, e2)}}),
+                    /*check=*/7);
+    EXPECT_TRUE(verify(s, &none)) << why;
+  }
+}
+
+// The checks a member's own two messages prove are never taken on a vote; only 0, 2 and 8
+// (a bad share, package or proof only its recipient can judge) are.
+TEST(GatewayBridgeSlashEvidence, only_checks_0_2_8_are_voted)
+{
+  const auto c = make_committee(cryptonote::bridge_committee_size(NET_FC));
+  const size_t T = cryptonote::bridge_committee_threshold(NET_FC);
+  std::string why;
+  for (uint8_t check : {uint8_t{1}, uint8_t{4}, uint8_t{5}, uint8_t{6}, uint8_t{7}, uint8_t{9}})
+  {
+    auto s = sign_slash(c, 2, {0, 1, 3, 4}, 3, 5000);
+    s.failing_check = check;
+    EXPECT_FALSE(verify_bridge_slash_evidence(s, c.ed_pub, T, NET_FC, why)) << "check " << int(check);
+    EXPECT_NE(why.find("not by accusers"), std::string::npos) << why;
+  }
+
+  // Kind 2: a bundle under t+1 accusers' signatures of the v3 message.
+  auto bundle = evidence_report(bridge_slash_evidence_kind::bundle, "the bundle", BRIDGE_LEG_PGW, 0, 2, 3);
+  const std::string msg = bridge_slash_message(NET_FC, bundle);
+  for (uint16_t idx : {0, 1, 3, 4})
+  {
+    bridge_slash_signature sig{};
+    sig.voter_index = idx;
+    crypto_sign_detached(sig.signature.data, nullptr, reinterpret_cast<const unsigned char*>(msg.data()), msg.size(),
+                         c.ed_sec[idx].data);
+    bundle.accusers.push_back(sig);
+  }
+  EXPECT_TRUE(verify_bridge_slash_evidence(bundle, c.ed_pub, T, NET_FC, why)) << why;
+  auto short_of = bundle;
+  short_of.accusers.pop_back();
+  EXPECT_FALSE(verify_bridge_slash_evidence(short_of, c.ed_pub, T, NET_FC, why));
+  auto voted_7 = bundle;
+  voted_7.failing_check = 7;
+  EXPECT_FALSE(verify_bridge_slash_evidence(voted_7, c.ed_pub, T, NET_FC, why));
+}
+
+// The mint tag is the one the signer and the wBDX contract use.
+TEST(GatewayBridgeMintApproval, mint_tag_is_the_signers)
+{
+  const crypto::hash tag = bridge_mint_tag();
+  EXPECT_EQ(hexof(tag.data), "2add0af7a298cb197030ba893d16279820a53d9214b4d3131733a2486b3366d4");
+}
+
+// Kind 3 (R10a): an approval of a mint the chain contradicts, judged by the chain alone.
+TEST(GatewayBridgeMintApproval, a_contradicted_mint_convicts_its_approver)
+{
+  const auto c = make_committee(cryptonote::bridge_committee_size(NET_FC));
+  const auto key = attested_key();
+  const std::vector<bridge_committee_key> keys{key};
+  const bridge_key_id kid = pevm_key_id(key);
+  const crypto::hash& g = bridge_chain_genesis(NET_FC);
+  const size_t T = cryptonote::bridge_committee_threshold(NET_FC);
+  const uint16_t leader = 0, acc = 2;
+
+  // abi.encode(MINT_TAG, chainId, contract, to, amount, beldexTxid, outputIndex)
+  auto preimage = [](uint64_t amount, const crypto::hash& tag, uint32_t output_index) {
+    std::string p(reinterpret_cast<const char*>(tag.data), 32);
+    auto word_u64 = [&](uint64_t v) {
+      std::string w(24, '\0');
+      for (int i = 7; i >= 0; --i) w.push_back(static_cast<char>((v >> (8 * i)) & 0xff));
+      return w;
+    };
+    p += word_u64(1);                                    // chain id
+    p += std::string(12, '\0') + std::string(20, '\x22'); // contract
+    p += std::string(12, '\0') + std::string(20, '\x11'); // to
+    p += word_u64(amount);
+    p += std::string(32, '\x77');                        // the Beldex deposit txid
+    p += word_u64(output_index);
+    return p;
+  };
+  auto evidence = [&](const std::string& body, const std::string* ack_names = nullptr) {
+    const std::string prop = wire_msg(BRIDGE_LEG_PEVM, 3, 0x55, 0, leader, bridge_wire_type::propose, body, true);
+    crypto::hash h;
+    const std::string& named = ack_names ? *ack_names : body;
+    crypto_hash_sha256(reinterpret_cast<unsigned char*>(h.data), reinterpret_cast<const unsigned char*>(named.data()), named.size());
+    const std::string ack = wire_msg(BRIDGE_LEG_PEVM, 3, 0x55, 0, acc, bridge_wire_type::ack_for,
+                                     std::string(h.data, 32), false);
+    return encode_bridge_frame_list({{prop, sign_wire_v2(c.ed_sec[leader], g, kid, prop)},
+                                     {ack, sign_wire_v2(c.ed_sec[acc], g, kid, ack)}});
+  };
+  auto report = [&](std::string ev) {
+    return evidence_report(bridge_slash_evidence_kind::mint_approval, std::move(ev), BRIDGE_LEG_PEVM, 9, acc, 3);
+  };
+
+  bridge_deposit dep{};
+  dep.found = true;
+  dep.height = 100;
+  dep.to_bridge_gateway = true;
+  dep.amount = 999;
+  bridge_mint_view mint;
+  mint.chain_height = 100 + BRIDGE_SLASH_DEPOSIT_DEPTH;
+  crypto::hash asked_txid{};
+  uint32_t asked_index = 0xffffffff;
+  mint.resolve = [&](const crypto::hash& txid, uint32_t idx) { asked_txid = txid; asked_index = idx; return dep; };
+  std::string why;
+  auto verify = [&](const tx_extra_bridge_slash& s, network_type net = NET_FC, const bridge_mint_view* m = nullptr) {
+    why.clear();
+    return verify_bridge_slash_evidence(s, c.ed_pub, T, net, why, &keys, m ? m : &mint);
+  };
+
+  const crypto::hash tag = bridge_mint_tag();
+  const auto contradicted = report(evidence(preimage(1000, tag, 5)));
+  EXPECT_TRUE(verify(contradicted)) << why;
+  crypto::hash deposit_txid;
+  std::memset(deposit_txid.data, 0x77, sizeof(deposit_txid.data));
+  EXPECT_EQ(asked_txid, deposit_txid);
+  EXPECT_EQ(asked_index, 5u);
+
+  // The deposit backs it: no fault.
+  dep.amount = 1000;
+  EXPECT_FALSE(verify(contradicted));
+  // A deposit not to the bridge gateway backs no mint at all.
+  dep.to_bridge_gateway = false;
+  EXPECT_TRUE(verify(contradicted)) << why;
+  dep.to_bridge_gateway = true;
+  dep.amount = 999;
+
+  // Judged only on a deposit that exists and is deep enough.
+  mint.chain_height = 100 + BRIDGE_SLASH_DEPOSIT_DEPTH - 1;
+  EXPECT_FALSE(verify(contradicted));
+  mint.chain_height = 100 + BRIDGE_SLASH_DEPOSIT_DEPTH;
+  dep.found = false;
+  EXPECT_FALSE(verify(contradicted)) << "a mint without a deposit is not judged";
+  dep.found = true;
+
+  // Never on devnet, never without a chain view.
+  EXPECT_FALSE(verify(contradicted, network_type::DEVNET));
+  {
+    why.clear();
+    EXPECT_FALSE(verify_bridge_slash_evidence(contradicted, c.ed_pub, T, NET_FC, why, &keys, nullptr));
+  }
+
+  // Not a mint, an approval of another proposal, or not the accused's approval.
+  crypto::hash other_tag = tag;
+  other_tag.data[0] ^= 1;
+  EXPECT_FALSE(verify(report(evidence(preimage(1000, other_tag, 5)))));
+  EXPECT_FALSE(verify(report(evidence(preimage(1000, tag, 5) + "x"))));
+  const std::string other = preimage(7, tag, 5);
+  EXPECT_FALSE(verify(report(evidence(preimage(1000, tag, 5), &other))));
+  auto wrong_accused = report(evidence(preimage(1000, tag, 5)));
+  wrong_accused.accused_index = 1;
+  commit_to_evidence(wrong_accused);
+  EXPECT_FALSE(verify(wrong_accused));
+  auto wrong_check = contradicted;
+  wrong_check.failing_check = 5;
+  EXPECT_FALSE(verify(wrong_check));
+}
+
+// A mint approval stays provable after the member that proposed the mint has left or been
+// slashed: the proposal is checked against the key its sender held in that committee.
+TEST(GatewayBridgeMintApproval, the_approver_answers_after_the_proposer_is_gone)
+{
+  const size_t N = cryptonote::bridge_committee_size(NET_FC);
+  const uint64_t E = cryptonote::bridge_epoch_blocks(NET_FC);
+  const auto c = make_committee(N);
+  const auto key = attested_key();
+  const bridge_key_id kid = pevm_key_id(key);
+  const crypto::hash& g = bridge_chain_genesis(NET_FC);
+  const uint16_t leader = 0, acc = 2;
+
+  // A mint of 1000 against a deposit of 999.
+  const crypto::hash tag = bridge_mint_tag();
+  std::string body(reinterpret_cast<const char*>(tag.data), 32);
+  auto word_u64 = [](uint64_t v) {
+    std::string w(24, '\0');
+    for (int i = 7; i >= 0; --i) w.push_back(static_cast<char>((v >> (8 * i)) & 0xff));
+    return w;
+  };
+  body += word_u64(1) + std::string(12, '\0') + std::string(20, '\x22') + std::string(12, '\0')
+        + std::string(20, '\x11') + word_u64(1000) + std::string(32, '\x77') + word_u64(5);
+  const std::string prop = wire_msg(BRIDGE_LEG_PEVM, 3, 0x55, 0, leader, bridge_wire_type::propose, body, true);
+  crypto::hash h;
+  crypto_hash_sha256(reinterpret_cast<unsigned char*>(h.data), reinterpret_cast<const unsigned char*>(body.data()), body.size());
+  const std::string ack = wire_msg(BRIDGE_LEG_PEVM, 3, 0x55, 0, acc, bridge_wire_type::ack_for, std::string(h.data, 32), false);
+  const auto s = evidence_report(bridge_slash_evidence_kind::mint_approval,
+                                 encode_bridge_frame_list({{prop, sign_wire_v2(c.ed_sec[leader], g, kid, prop)},
+                                                           {ack, sign_wire_v2(c.ed_sec[acc], g, kid, ack)}}),
+                                 BRIDGE_LEG_PEVM, 9, acc, 3);
+  bridge_deposit dep{};
+  dep.found = true;
+  dep.height = 100;
+  dep.to_bridge_gateway = true;
+  dep.amount = 999;
+  bridge_mint_view mint;
+  mint.chain_height = 100 + BRIDGE_SLASH_DEPOSIT_DEPTH;
+  mint.resolve = [&](const crypto::hash&, uint32_t) { return dep; };
+
+  auto fresh = [&](master_node_list::state_t& cur) {
+    cur.height = 5000;
+    for (size_t i = 0; i < N; ++i) seat_member(cur, c.mn[i], c.ed_pub[i], 100 + i);
+    cur.bridge_key_attestations.push_back(attested_record(key, 3));
+  };
+
+  // The proposer left after proposing.
+  {
+    master_node_list::state_t cur(nullptr);
+    fresh(cur);
+    give_bond(cur, c.mn[leader]);
+    cur.hold_bridge_bond_on_deregister(NET_FC, c.mn[leader], *cur.master_nodes_infos.at(c.mn[leader]), 3 * E + 10);
+    cur.master_nodes_infos.erase(c.mn[leader]);
+    EXPECT_EQ(cur.bridge_member_signer_key(c.mn[leader], 3 * E), c.ed_pub[leader]);
+    ASSERT_TRUE(run_slash(cur, c, s, 5000, &mint));
+    EXPECT_TRUE(cur.master_nodes_infos.at(c.mn[acc])->bridge_seat.is_forfeited());
+    EXPECT_FALSE(cur.bridge_departed_bonds[0].is_forfeited()) << "the proposer is not the one accused";
+  }
+  // The proposer was slashed for something else first.
+  {
+    master_node_list::state_t cur(nullptr);
+    fresh(cur);
+    ASSERT_TRUE(run_slash(cur, c, sign_slash(c, leader, {1, 3, 4, 5}, 3, 4000), 4000));
+    ASSERT_TRUE(cur.master_nodes_infos.at(c.mn[leader])->bridge_seat.is_forfeited());
+    ASSERT_TRUE(run_slash(cur, c, s, 4000 + E, &mint));
+    EXPECT_TRUE(cur.master_nodes_infos.at(c.mn[acc])->bridge_seat.is_forfeited());
+  }
+  // A proposer whose seat came after that committee has no key there: nothing to check against.
+  {
+    master_node_list::state_t cur(nullptr);
+    fresh(cur);
+    seat_member(cur, c.mn[leader], c.ed_pub[leader], 3 * E + 1);
+    EXPECT_EQ(cur.bridge_member_signer_key(c.mn[leader], 3 * E), crypto::ed25519_public_key::null());
+    EXPECT_FALSE(run_slash(cur, c, s, 5000, &mint));
+  }
+}
+
+// At most one slash applies per bridge epoch, and only an applied one counts: a valid report
+// past the cap lands in the next epoch.
+TEST(GatewayBridgeSlash, one_slash_per_epoch)
+{
+  const size_t N = cryptonote::bridge_committee_size(NET_FC);
+  const uint64_t E = cryptonote::bridge_epoch_blocks(NET_FC);
+  auto c = make_committee(N);
+  master_node_list::state_t cur(nullptr);
+  cur.height = 5000;
+  for (size_t i = 0; i < N; ++i) seat_member(cur, c.mn[i], c.ed_pub[i], 100 + i);
+  const uint64_t h = 41 * E + 10;
+
+  // A rejected report spends nothing.
+  EXPECT_FALSE(run_slash(cur, c, sign_slash(c, 2, {0, 1, 3}, 3, h), h));
+  EXPECT_TRUE(cur.check_bridge_slash_cap(NET_FC, h));
+
+  ASSERT_TRUE(run_slash(cur, c, sign_slash(c, 2, {0, 1, 3, 4}, 3, h), h));
+  EXPECT_FALSE(cur.check_bridge_slash_cap(NET_FC, h + 1));
+
+  // A second, valid report in the same epoch waits.
+  EXPECT_FALSE(run_slash(cur, c, sign_slash(c, 5, {0, 1, 3, 4}, 3, h), h + 1));
+  EXPECT_TRUE(cur.master_nodes_infos.at(c.mn[5])->bridge_seat.is_active_seat());
+  EXPECT_FALSE(run_slash(cur, c, sign_slash(c, 5, {0, 1, 3, 4}, 3, h), 42 * E - 1));
+
+  // The next epoch takes it.
+  EXPECT_TRUE(cur.check_bridge_slash_cap(NET_FC, 42 * E));
+  EXPECT_TRUE(run_slash(cur, c, sign_slash(c, 5, {0, 1, 3, 4}, 3, h), 42 * E));
+  EXPECT_TRUE(cur.master_nodes_infos.at(c.mn[5])->bridge_seat.is_forfeited());
+  EXPECT_EQ(cur.bridge_slash_epoch, 42u);
+  EXPECT_EQ(cur.bridge_slash_count, 1u);
+}
+
+// A member that left answers for what it signed with the bond held since, convicted by its own
+// frames under the key it left with.
+TEST(GatewayBridgeSlash, a_departed_member_answers_with_its_held_bond)
+{
+  const size_t N = cryptonote::bridge_committee_size(NET_FC);
+  auto c = make_committee(N);
+  master_node_list::state_t cur(nullptr);
+  cur.height = 5000;
+  for (size_t i = 0; i < N; ++i) seat_member(cur, c.mn[i], c.ed_pub[i], 100 + i);
+  const auto key = attested_key();
+  cur.bridge_key_attestations.push_back(attested_record(key, 3));
+
+  const uint16_t acc = 2;
+  const crypto::key_image ki = give_bond(cur, c.mn[acc]);
+  cur.hold_bridge_bond_on_deregister(NET_FC, c.mn[acc], *cur.master_nodes_infos.at(c.mn[acc]), 4000);
+  cur.master_nodes_infos.erase(c.mn[acc]);
+  ASSERT_EQ(cur.bridge_departed_bonds.size(), 1u);
+  ASSERT_EQ(cur.bridge_departed_signers.size(), 1u);
+  EXPECT_EQ(cur.bridge_accused_signer_key(c.mn[acc], 3 * cryptonote::bridge_epoch_blocks(NET_FC)), c.ed_pub[acc]);
+
+  const auto s = evidence_report(bridge_slash_evidence_kind::frames, two_proposals(c, acc, acc, pgw_key_id(key)),
+                                 BRIDGE_LEG_PGW, 4, acc, 3);
+  // Not before the key is attested.
+  cur.bridge_key_attestations.back().attested_height = 0;
+  EXPECT_FALSE(run_slash(cur, c, s, 5000));
+  cur.bridge_key_attestations.back().attested_height = 1;
+
+  ASSERT_TRUE(run_slash(cur, c, s, 5000));
+  EXPECT_TRUE(cur.bridge_departed_bonds[0].is_forfeited());
+  ASSERT_NE(blacklisted(cur, ki), nullptr);
+  EXPECT_EQ(blacklisted(cur, ki)->unlock_height, std::numeric_limits<uint64_t>::max());
+
+  // Burned: never released, and never slashed twice.
+  cur.finalize_bridge_unbonds(5000 + cryptonote::bridge_bond_unlock_blocks(NET_FC) + 1000000);
+  EXPECT_NE(blacklisted(cur, ki), nullptr);
+  ASSERT_EQ(cur.bridge_departed_bonds.size(), 1u);
+  EXPECT_FALSE(run_slash(cur, c, s, 5000 + cryptonote::bridge_epoch_blocks(NET_FC)));
+}
+
+// A node that left twice answers for each seat with that seat's bond, convicted under the key
+// that seat signed with: a report about its first seat forfeits the first bond only, and is
+// checked against the first key, not the one it left with last.
+TEST(GatewayBridgeSlash, a_node_that_left_twice_answers_for_each_seat_with_its_bond)
+{
+  const size_t N = cryptonote::bridge_committee_size(NET_FC);
+  const uint64_t E = cryptonote::bridge_epoch_blocks(NET_FC);
+  auto c = make_committee(N);
+  master_node_list::state_t cur(nullptr);
+  cur.height = 5000;
+  for (size_t i = 0; i < N; ++i) seat_member(cur, c.mn[i], c.ed_pub[i], 100 + i);
+  const auto key = attested_key();
+  cur.bridge_key_attestations.push_back(attested_record(key, 3));
+
+  const uint16_t acc = 2;
+  const crypto::public_key mn = c.mn[acc];
+  // First seat: in epoch 3's committee, then gone.
+  const crypto::key_image first = give_bond(cur, mn);
+  cur.hold_bridge_bond_on_deregister(NET_FC, mn, *cur.master_nodes_infos.at(mn), 3 * E + 10);
+  cur.master_nodes_infos.erase(mn);
+  // Second seat, under a new signer key, registered after that committee; gone too.
+  crypto::ed25519_public_key later_pub; crypto::ed25519_secret_key later_sec;
+  crypto_sign_ed25519_keypair(later_pub.data, later_sec.data);
+  seat_member(cur, mn, later_pub, 3 * E + 20);
+  const crypto::key_image second = give_bond(cur, mn);
+  cur.hold_bridge_bond_on_deregister(NET_FC, mn, *cur.master_nodes_infos.at(mn), 3 * E + 30);
+  cur.master_nodes_infos.erase(mn);
+  ASSERT_EQ(cur.bridge_departed_bonds.size(), 2u);
+  ASSERT_EQ(cur.bridge_departed_signers.size(), 2u);
+
+  // Each committee's report is checked against the key of the seat that sat in it.
+  EXPECT_EQ(cur.bridge_accused_signer_key(mn, 3 * E), c.ed_pub[acc]);
+  EXPECT_EQ(cur.bridge_accused_signer_key(mn, 3 * E + 20), later_pub);
+  EXPECT_EQ(cur.bridge_accused_signer_key(mn, 4 * E), later_pub);
+  EXPECT_EQ(cur.bridge_accused_signer_key(mn, 50), crypto::ed25519_public_key::null()) << "before either seat";
+
+  // Its own frames from the first seat convict it, under the first key.
+  const auto s = evidence_report(bridge_slash_evidence_kind::frames, two_proposals(c, acc, acc, pgw_key_id(key)),
+                                 BRIDGE_LEG_PGW, 4, acc, 3);
+  ASSERT_TRUE(run_slash(cur, c, s, 5000));
+  // The first seat's bond burns; the second seat's does not.
+  EXPECT_TRUE(cur.bridge_departed_bonds[0].is_forfeited());
+  EXPECT_FALSE(cur.bridge_departed_bonds[1].is_forfeited());
+  ASSERT_NE(blacklisted(cur, first), nullptr);
+  EXPECT_EQ(blacklisted(cur, first)->unlock_height, std::numeric_limits<uint64_t>::max());
+  ASSERT_NE(blacklisted(cur, second), nullptr);
+  EXPECT_NE(blacklisted(cur, second)->unlock_height, std::numeric_limits<uint64_t>::max());
+  // The first seat is spent: no key left to check a report about it against.
+  EXPECT_EQ(cur.bridge_accused_signer_key(mn, 3 * E), crypto::ed25519_public_key::null());
+  EXPECT_EQ(cur.bridge_accused_signer_key(mn, 4 * E), later_pub);
+  EXPECT_FALSE(run_slash(cur, c, s, 5000 + E)) << "the first seat is already slashed";
+
+  // Once the second seat's bond is released, its record goes with it; the burned seat's stays.
+  cur.bridge_departed_bonds[1].serving_key_epoch.clear();
+  cur.finalize_bridge_unbonds(3 * E + 30 + cryptonote::bridge_bond_unlock_blocks(NET_FC));
+  ASSERT_EQ(cur.bridge_departed_bonds.size(), 1u);
+  ASSERT_EQ(cur.bridge_departed_signers.size(), 1u);
+  EXPECT_EQ(cur.bridge_departed_signers[0].signer_ed25519, c.ed_pub[acc]);
+  EXPECT_EQ(blacklisted(cur, second), nullptr);
+}
+
+// A slashed seat that is then deregistered keeps its bond burned (it must not become a departed
+// bond that unlocks on the window).
+TEST(GatewayBridgeSlash, a_forfeited_bond_stays_burned_when_its_node_leaves)
+{
+  const size_t N = cryptonote::bridge_committee_size(NET_FC);
+  auto c = make_committee(N);
+  master_node_list::state_t cur(nullptr);
+  cur.height = 5000;
+  for (size_t i = 0; i < N; ++i) seat_member(cur, c.mn[i], c.ed_pub[i], 100 + i);
+  const crypto::key_image ki = give_bond(cur, c.mn[2]);
+  ASSERT_TRUE(run_slash(cur, c, sign_slash(c, 2, {0, 1, 3, 4}, 3, 5000), 5000));
+
+  cur.hold_bridge_bond_on_deregister(NET_FC, c.mn[2], *cur.master_nodes_infos.at(c.mn[2]), 5001);
+  cur.master_nodes_infos.erase(c.mn[2]);
+  ASSERT_NE(blacklisted(cur, ki), nullptr);
+  EXPECT_EQ(blacklisted(cur, ki)->unlock_height, std::numeric_limits<uint64_t>::max());
+  ASSERT_EQ(cur.bridge_departed_bonds.size(), 1u);
+  EXPECT_TRUE(cur.bridge_departed_bonds[0].is_forfeited());
+
+  cur.finalize_bridge_unbonds(5001 + cryptonote::bridge_bond_unlock_blocks(NET_FC) + 1000000);
+  EXPECT_NE(blacklisted(cur, ki), nullptr);
+  // And it is not slashed again from its departed bond.
+  EXPECT_FALSE(run_slash(cur, c, sign_slash(c, 2, {0, 1, 3, 4}, 3, 5000), 5000 + cryptonote::bridge_epoch_blocks(NET_FC)));
+}
+
+// A member that left and registered again answers for its old seat with the bond held from it,
+// never with its new one; with none held, there is nothing to slash.
+TEST(GatewayBridgeSlash, a_new_seat_does_not_answer_for_an_old_one)
+{
+  const size_t N = cryptonote::bridge_committee_size(NET_FC);
+  auto c = make_committee(N);
+  master_node_list::state_t cur(nullptr);
+  cur.height = 5000;
+  for (size_t i = 0; i < N; ++i) seat_member(cur, c.mn[i], c.ed_pub[i], 100 + i);
+  const uint64_t committee_height = 3 * cryptonote::bridge_epoch_blocks(NET_FC);
+
+  // Member 2 registered again after epoch 3's committee was drawn, holding no older bond.
+  seat_member(cur, c.mn[2], c.ed_pub[2], committee_height + 1);
+  const auto s = sign_slash(c, 2, {0, 1, 3, 4}, 3, 5000);
+  EXPECT_FALSE(run_slash(cur, c, s, 5000));
+  EXPECT_FALSE(cur.master_nodes_infos.at(c.mn[2])->bridge_seat.is_forfeited());
+
+  // With a bond held from the old seat, that bond answers; the new seat is untouched.
+  master_nodes::bridge_departed_bond held{};
+  held.master_node = c.mn[2];
+  held.unlock_height = 9999;
+  cur.bridge_departed_bonds.push_back(held);
+  ASSERT_TRUE(run_slash(cur, c, s, 5000));
+  EXPECT_TRUE(cur.bridge_departed_bonds[0].is_forfeited());
+  EXPECT_FALSE(cur.master_nodes_infos.at(c.mn[2])->bridge_seat.is_forfeited());
+  EXPECT_TRUE(cur.master_nodes_infos.at(c.mn[2])->bridge_seat.is_active_seat());
+}
+
+// A signer key belongs to one seat: a second seat under it would make a frame's sender ambiguous.
+TEST(GatewayBridgeSlash, a_signer_key_belongs_to_one_seat)
+{
+  master_node_list::state_t cur(nullptr);
+  const auto c = make_committee(2);
+  seat_member(cur, c.mn[0], c.ed_pub[0], 100);
+  EXPECT_TRUE(cur.bridge_signer_key_in_use(c.ed_pub[0], c.mn[1]));
+  EXPECT_FALSE(cur.bridge_signer_key_in_use(c.ed_pub[0], c.mn[0])) << "its own seat re-registering";
+  EXPECT_FALSE(cur.bridge_signer_key_in_use(c.ed_pub[1], c.mn[1]));
+  auto info = std::make_shared<master_node_info>(*cur.master_nodes_infos.at(c.mn[0]));
+  info->bridge_seat.registered = false;
+  cur.master_nodes_infos[c.mn[0]] = info;
+  EXPECT_FALSE(cur.bridge_signer_key_in_use(c.ed_pub[0], c.mn[1])) << "a released seat's key is free";
+}
+
+// The keys a report is judged against are its committee's attested ones only.
+TEST(GatewayBridgeSlash, committee_keys_come_from_attested_records)
+{
+  master_node_list::state_t cur(nullptr);
+  auto k = attested_key();
+  cur.bridge_key_attestations.push_back(attested_record(k, 3));
+  k.pgw_vk.data[0] = 1;
+  cur.bridge_key_attestations.push_back(attested_record(k, 3, /*attested=*/0));
+  k.pgw_vk.data[0] = 2;
+  cur.bridge_key_attestations.push_back(attested_record(k, 4));
+  k.pgw_vk.data[0] = 3;
+  auto round = attested_record(k, 3);
+  round.round_height = 400;
+  cur.bridge_key_attestations.push_back(round);
+
+  auto epoch3 = cur.bridge_committee_keys(3, 0);
+  ASSERT_EQ(epoch3.size(), 1u);
+  EXPECT_EQ(epoch3[0].pgw_vk, attested_key().pgw_vk);
+  auto standby = cur.bridge_committee_keys(3, 400);
+  ASSERT_EQ(standby.size(), 1u);
+  EXPECT_EQ(standby[0].pgw_vk.data[0], 3);
+  EXPECT_TRUE(cur.bridge_committee_keys(5, 0).empty());
+}
+
+// The slash count and the departed signers survive a restart; an older state loads without them.
+TEST(GatewayBridgeSlash, slash_state_survives_serialization)
+{
+  master_node_list::state_serialized s{};
+  s.version = master_node_list::state_serialized::get_version(hf::hf23_bridge);
+  s.bridge_slash_epoch = 41;
+  s.bridge_slash_count = 1;
+  master_nodes::bridge_departed_signer d{};
+  d.master_node = rand_pubkey();
+  std::memset(d.signer_ed25519.data, 0x42, sizeof(d.signer_ed25519.data));
+  d.registration_height = 777;
+  const crypto::public_key r = rand_pubkey();
+  d.key_images.emplace_back();
+  std::memcpy(d.key_images[0].data, r.data, sizeof(r.data));
+  s.bridge_departed_signers.push_back(d);
+
+  master_node_list::state_serialized got{};
+  ASSERT_NO_THROW(serialization::parse_binary(serialization::dump_binary(s), got));
+  EXPECT_EQ(got.bridge_slash_epoch, 41u);
+  EXPECT_EQ(got.bridge_slash_count, 1u);
+  ASSERT_EQ(got.bridge_departed_signers.size(), 1u);
+  EXPECT_EQ(got.bridge_departed_signers[0].master_node, d.master_node);
+  EXPECT_EQ(got.bridge_departed_signers[0].signer_ed25519, d.signer_ed25519);
+  EXPECT_EQ(got.bridge_departed_signers[0].registration_height, 777u);
+  ASSERT_EQ(got.bridge_departed_signers[0].key_images.size(), 1u);
+  EXPECT_EQ(got.bridge_departed_signers[0].key_images[0], d.key_images[0]);
+
+  // A version-11 state kept its seats without heights or bonds: they load as such.
+  s.version = master_node_list::state_serialized::version_t::version_11_bridge_slash;
+  master_node_list::state_serialized v11{};
+  ASSERT_NO_THROW(serialization::parse_binary(serialization::dump_binary(s), v11));
+  EXPECT_EQ(v11.bridge_slash_count, 1u);
+  ASSERT_EQ(v11.bridge_departed_signers.size(), 1u);
+  EXPECT_EQ(v11.bridge_departed_signers[0].master_node, d.master_node);
+  EXPECT_EQ(v11.bridge_departed_signers[0].signer_ed25519, d.signer_ed25519);
+  EXPECT_EQ(v11.bridge_departed_signers[0].registration_height, 0u);
+  EXPECT_TRUE(v11.bridge_departed_signers[0].key_images.empty());
+
+  s.version = master_node_list::state_serialized::version_t::version_10_bridge_pauses;
+  master_node_list::state_serialized older{};
+  ASSERT_NO_THROW(serialization::parse_binary(serialization::dump_binary(s), older));
+  EXPECT_EQ(older.bridge_slash_count, 0u);
+  EXPECT_TRUE(older.bridge_departed_signers.empty());
+}
+
+// A slashed seat cannot unbond: its unbond request is already set, and its bond stays burned.
+TEST(GatewayBridgeSlash, a_slashed_seat_cannot_unbond)
+{
+  const size_t N = cryptonote::bridge_committee_size(NET_FC);
+  auto c = make_committee(N);
+  crypto::secret_key accused_sk;
+  crypto::generate_keys(c.mn[2], accused_sk); // the accused's master node key, to sign its unbond
+  master_node_list::state_t cur(nullptr);
+  cur.height = 5000;
+  for (size_t i = 0; i < N; ++i) seat_member(cur, c.mn[i], c.ed_pub[i], 100 + i);
+  ASSERT_TRUE(run_slash(cur, c, sign_slash(c, 2, {0, 1, 3, 4}, 3, 5000), 5000));
+
+  EXPECT_FALSE(run_unbond(cur, c.mn[2], accused_sk, 5001));
+  const auto& bs = cur.master_nodes_infos.at(c.mn[2])->bridge_seat;
+  EXPECT_TRUE(bs.is_forfeited());
+  EXPECT_EQ(bs.requested_unbond_height, 5000u);
+}
+
+// The signer's v3 report vector (slash.rs the_v3_vector_is_pinned): consensus signs exactly the
+// bytes the signer does. Consensus binds the network's own genesis, so the vector's 11 x 32 genesis
+// is swapped for it; every other byte is the signer's.
+TEST(GatewayBridgeSlashEvidence, the_v3_vector_matches_the_signer)
+{
+  crypto::ed25519_signature s1, s2;
+  std::memset(s1.data, 0x01, 64);
+  std::memset(s2.data, 0x02, 64);
+  tx_extra_bridge_slash s = evidence_report(
+      bridge_slash_evidence_kind::frames,
+      encode_bridge_frame_list({{std::string(5, '\xaa'), s1}, {std::string(6, '\xbb'), s2}}),
+      BRIDGE_LEG_PGW, 4, 3, 7);
+  s.height = 1234;
+  EXPECT_EQ(hexof(s.transcript_root.data), "813498352f4646efca6888473bcb89a5094119a8d79e769876189648abd030b0");
+  const crypto::hash& g = bridge_chain_genesis(NET_FC);
+  const std::string expected = "bridge_slash_evidence_v1" + std::string(g.data, 32)
+      + unhex("030101" "813498352f4646efca6888473bcb89a5094119a8d79e769876189648abd030b0"
+              "0403000700000000000000d204000000000000" "0000000000000000");
+  EXPECT_EQ(hexof(bridge_slash_message(NET_FC, s)), hexof(expected));
 }

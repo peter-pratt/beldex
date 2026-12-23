@@ -28,12 +28,31 @@
 //! [`SessionTransport`]); the live binary path additionally needs `omq-mesh` +
 //! `omq-client` (see the `live-dkg` feature and `main.rs`).
 //!
+//! **Echo round and slashing (guide R4).** Once every round-1 package is in, each member
+//! broadcasts `DKG_ECHO ‖ n × SHA-256(round-1 package as received)` in sender-index order.
+//! Round 2 starts only when all `n − 1` peer echoes match this member's own; otherwise the
+//! run fails with [`DriverError::Inconsistent`] naming the senders whose hash differs. Before
+//! it does, the member forwards the signed round-1 packages it holds from those senders and
+//! listens [`EVIDENCE_EXCHANGE`]: two signed versions from one sender end the run with
+//! [`DriverError::Equivocated`] (check 1). Key-generation frames are signed for `NO_KEY_ID`.
+//! Echoes go through the same detector, and the member also forwards the signed echoes that
+//! disagreed with its own: a member that sent two different echoes is proven by them (check 7;
+//! guide 13 known limit 4, closed with the human's approval 2026-12-11).
+//!
+//! **Bad packages (guide R3).** Over wire v2 round 2 travels as `DKG_ROUND2_TO ‖ recipient ‖
+//! package`, so a signed round-2 message names whom its secret share was for. A round-1
+//! package whose proof of knowledge fails, or a secret share that fails against its sender's
+//! commitment, ends the run with [`DriverError::BadKeyPackage`] naming the sender, with the
+//! signed messages that prove it ([`verify_bad_dkg_package`] checks them).
+//!
 //! NOTE: the `frost-ed25519` 2.x DKG package `serialize`/`deserialize` API is used
 //! as documented; if the pinned version differs, adjust here — isolated behind the
 //! feature, exactly like `frost_dkg` / `cggmp21_interop`.
 
 use crate::committee::CommitteeView;
-use crate::dkg::{decode_dkg_payload, encode_dkg_payload, DkgLeg, DkgSession, DKG_HELLO, DKG_ROUND1, DKG_ROUND2};
+use crate::detect::Detector;
+use crate::dkg::{decode_dkg_payload, encode_dkg_payload, DkgLeg, DkgSession, DKG_ECHO, DKG_HELLO, DKG_ROUND1, DKG_ROUND2, DKG_ROUND2_TO};
+use crate::wire_auth::SignedFrame;
 use crate::share_store::ShareStore;
 use crate::transport::Leg;
 use crate::wire::{SessionMsg, SessionTransport, WireMsg};
@@ -43,6 +62,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 type Id = frost::Identifier;
+
+/// How long a member that cannot go on listens for a second signed version of a message
+/// held, after forwarding what it holds (guide R2, R4).
+pub const EVIDENCE_EXCHANGE: Duration = Duration::from_secs(5);
 
 /// A frame the driver wants sent: to everyone, or to one peer by committee index.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +97,26 @@ pub enum DriverError {
     /// [`crate::wire::SEND_RETRY_WINDOW`]: the run cannot complete without them, so it
     /// stops here and names them rather than waiting out its timeout.
     Undelivered(String),
+    /// A member signed two different versions of a message it may send once per run: the
+    /// proof. The run cannot finish; the caller learns the conflict (exclusion, report).
+    Equivocated(crate::detect::Conflict),
+    /// This node sits the attempt out: the slashing-protection record holds a different
+    /// message for its slot (sent before a restart), or could not be written.
+    SitOut(String),
+    /// The members did not all receive the same round-1 packages (the echo round, R4): the
+    /// senders whose packages were seen differently.
+    Inconsistent { suspects: Vec<u16> },
+    /// Signature shares that fail their check against this node's signing package (R1):
+    /// every signer named, and the proof (`encode_frames` of the signed share and every
+    /// signer's signed commitment) for each whose share named that very package.
+    BadShares { culprits: Vec<u16>, proofs: Vec<(u16, Vec<u8>)> },
+    /// A key-generation package that fails its check (R3): its sender, and the proof
+    /// (`encode_frames` of its signed round-1 package, and for a bad secret share the signed
+    /// round-2 message addressed to this node) when the frames are held.
+    BadKeyPackage { culprit: u16, proof: Option<Vec<u8>> },
+    /// A Pevm key-generation or aux-info run aborted by members cggmp21 names (R5a): what
+    /// failed, the members named, and a proof against each one its signed broadcasts prove.
+    PevmBlame { what: String, named: Vec<u16>, proofs: Vec<crate::pevm_blame::PevmProof> },
 }
 
 /// Run a driver over a [`crate::wire::Budgeted`] view of `transport`, and if a peer went
@@ -134,6 +177,25 @@ pub struct FrostDkgDriver {
     r2_secret: Option<frost::keys::dkg::round2::SecretPackage>,
     r1_pkgs: BTreeMap<Id, frost::keys::dkg::round1::Package>, // received incl. own
     r2_to_me: BTreeMap<Id, frost::keys::dkg::round2::Package>, // addressed to me
+
+    // echo round (R4)
+    /// Each member's round-1 package as received (own included), by committee index.
+    r1_bytes: BTreeMap<u16, Vec<u8>>,
+    /// This member's echo, once every round-1 package is in.
+    own_echo: Option<Vec<[u8; 32]>>,
+    /// The peers' echoes.
+    echoes: BTreeMap<u16, Vec<[u8; 32]>>,
+    /// Signed round-1 packages: the first from each member, and a detector for a second.
+    r1_frames: BTreeMap<u16, SignedFrame>,
+    /// Signed echoes: the first from each member (the same detector sees a second, check 7).
+    echo_frames: BTreeMap<u16, SignedFrame>,
+    /// The members whose echo disagreed with this member's own.
+    echo_dissenters: BTreeSet<u16>,
+    detector: Detector,
+    /// Whether round 2 names its recipient (wire v2, R3).
+    address_round2: bool,
+    /// The signed round-2 messages addressed to this node, by sender.
+    r2_frames: BTreeMap<u16, SignedFrame>,
 
     // result
     key_package_blob: Option<Vec<u8>>,
@@ -198,6 +260,15 @@ impl FrostDkgDriver {
             r2_secret: None,
             r1_pkgs: BTreeMap::new(),
             r2_to_me: BTreeMap::new(),
+            r1_bytes: BTreeMap::new(),
+            own_echo: None,
+            echoes: BTreeMap::new(),
+            r1_frames: BTreeMap::new(),
+            echo_frames: BTreeMap::new(),
+            echo_dissenters: BTreeSet::new(),
+            detector: Detector::new(),
+            address_round2: false,
+            r2_frames: BTreeMap::new(),
             key_package_blob: None,
             pubkey_package_blob: None,
             group_vk: None,
@@ -208,6 +279,7 @@ impl FrostDkgDriver {
             .serialize()
             .map_err(|e| DriverError::Frost(format!("serialize r1: {e}")))?;
         driver.r1_pkgs.insert(self_id, r1_pkg);
+        driver.r1_bytes.insert(self_index, own_bytes.clone());
         let _ = driver.session.on_round1(self_index as usize, own_bytes.clone());
 
         let broadcast = driver.wire(DKG_ROUND1, &own_bytes);
@@ -261,6 +333,20 @@ impl FrostDkgDriver {
         msg: &WireMsg,
         rng: &mut R,
     ) -> Result<Vec<Outbound>, DriverError> {
+        self.on_signed(msg, None, rng)
+    }
+
+    /// [`Self::on_wire`], with the frame the message came in when it was wire v2: a round-1
+    /// package's frame is checked for a second version first.
+    pub fn on_signed<R: RngCore + CryptoRng>(
+        &mut self,
+        msg: &WireMsg,
+        frame: Option<&SignedFrame>,
+        rng: &mut R,
+    ) -> Result<Vec<Outbound>, DriverError> {
+        if let Some(f) = frame {
+            self.observe(msg, f)?;
+        }
         if msg.leg != Leg::Pgw {
             return Err(DriverError::WrongLeg);
         }
@@ -276,11 +362,141 @@ impl FrostDkgDriver {
             return Ok(vec![]);
         };
 
+        if from >= self.n {
+            return Ok(vec![]);
+        }
         match round {
             DKG_ROUND1 => self.ingest_round1(from, pkg, rng),
+            DKG_ECHO => self.ingest_echo(from, pkg, rng),
             DKG_ROUND2 => self.ingest_round2(from, pkg, rng),
+            DKG_ROUND2_TO => {
+                // `recipient (u16 LE) ‖ package`: one addressed to another member is not ours.
+                let Some((to, package)) = pkg.split_first_chunk::<2>() else { return Err(DriverError::BadPackage(from)) };
+                if u16::from_le_bytes(*to) != self.self_index {
+                    return Ok(vec![]);
+                }
+                if let Some(f) = frame {
+                    self.r2_frames.entry(from).or_insert_with(|| f.clone());
+                }
+                self.ingest_round2(from, package, rng)
+            }
             _ => Ok(vec![]),
         }
+    }
+
+    /// Send round 2 as `DKG_ROUND2_TO ‖ recipient ‖ package` (wire v2: guide 3.1). Before round 2.
+    pub fn set_address_round2(&mut self, on: bool) {
+        self.address_round2 = on;
+    }
+
+    /// `culprit`'s bad package, with the proof when its signed frames are held: `[round 1]`
+    /// for a bad proof of knowledge, `[round 1, round 2 addressed here]` for a bad share.
+    fn bad_package(&self, culprit: u16, with_round2: bool) -> DriverError {
+        let proof = self.r1_frames.get(&culprit).and_then(|r1| {
+            if with_round2 {
+                let r2 = self.r2_frames.get(&culprit)?;
+                Some(crate::slash::encode_frames(&[r1, r2]))
+            } else {
+                Some(crate::slash::encode_frames(&[r1]))
+            }
+        });
+        DriverError::BadKeyPackage { culprit, proof }
+    }
+
+    fn index_of(&self, id: &Id) -> Option<u16> {
+        self.id_to_index.get(id).copied()
+    }
+
+    /// Whether `msg` is a round-1 package of this run, from a member.
+    fn is_run_round1(&self, msg: &WireMsg) -> bool {
+        msg.leg == Leg::Pgw
+            && msg.epoch == self.epoch
+            && msg.payload_hash == self.payload_hash
+            && msg.attempt == 0
+            && msg.from < self.n
+            && matches!(&msg.body, SessionMsg::Round(b) if b.first() == Some(&DKG_ROUND1))
+    }
+
+    /// Whether `msg` is an echo of this run, from a member.
+    fn is_run_echo(&self, msg: &WireMsg) -> bool {
+        msg.leg == Leg::Pgw
+            && msg.epoch == self.epoch
+            && msg.payload_hash == self.payload_hash
+            && msg.attempt == 0
+            && msg.from < self.n
+            && matches!(&msg.body, SessionMsg::Round(b) if b.first() == Some(&DKG_ECHO))
+    }
+
+    /// A signed round-1 package or echo of this run (received directly, or forwarded and
+    /// verified against its sender's own signature): a second version from one member ends
+    /// the run (check 1 for a round-1 package, 7 for an echo).
+    pub fn observe(&mut self, msg: &WireMsg, frame: &SignedFrame) -> Result<(), DriverError> {
+        let (round1, echo) = (self.is_run_round1(msg), self.is_run_echo(msg));
+        if !round1 && !echo {
+            return Ok(());
+        }
+        if let Some(c) = self.detector.observe(msg, frame) {
+            return Err(DriverError::Equivocated(c));
+        }
+        let held = if round1 { &mut self.r1_frames } else { &mut self.echo_frames };
+        held.entry(msg.from).or_insert_with(|| frame.clone());
+        Ok(())
+    }
+
+    /// The signed round-1 packages held from `members`.
+    pub fn held_round1(&self, members: &[u16]) -> Vec<SignedFrame> {
+        members.iter().filter_map(|m| self.r1_frames.get(m).cloned()).collect()
+    }
+
+    /// What to show the others when the echoes disagree: the signed round-1 packages of
+    /// `suspects`, and the signed echoes that disagreed with this member's own.
+    pub fn held_evidence(&self, suspects: &[u16]) -> Vec<SignedFrame> {
+        let mut out = self.held_round1(suspects);
+        out.extend(self.echo_dissenters.iter().filter_map(|m| self.echo_frames.get(m).cloned()));
+        out
+    }
+
+    /// Broadcast this member's echo once every round-1 package is in.
+    fn maybe_echo<R: RngCore + CryptoRng>(&mut self, rng: &mut R) -> Result<Vec<Outbound>, DriverError> {
+        if self.own_echo.is_some() || self.r1_bytes.len() as u16 != self.n {
+            return Ok(vec![]);
+        }
+        let hashes: Vec<[u8; 32]> = (0..self.n).map(|i| crate::coordinator::sha256(&self.r1_bytes[&i])).collect();
+        let body: Vec<u8> = hashes.concat();
+        self.own_echo = Some(hashes);
+        let mut outs = vec![Outbound::Broadcast(self.wire(DKG_ECHO, &body))];
+        outs.extend(self.check_echoes(rng)?);
+        Ok(outs)
+    }
+
+    fn ingest_echo<R: RngCore + CryptoRng>(&mut self, from: u16, body: &[u8], rng: &mut R) -> Result<Vec<Outbound>, DriverError> {
+        if from == self.self_index || self.echoes.contains_key(&from) {
+            return Ok(vec![]);
+        }
+        if body.len() != 32 * self.n as usize {
+            return Err(DriverError::BadPackage(from));
+        }
+        let hashes = body.chunks_exact(32).map(|c| c.try_into().expect("32 bytes")).collect();
+        self.echoes.insert(from, hashes);
+        self.check_echoes(rng)
+    }
+
+    /// Compare every peer echo with this member's own; start round 2 once all `n − 1` agree.
+    fn check_echoes<R: RngCore + CryptoRng>(&mut self, rng: &mut R) -> Result<Vec<Outbound>, DriverError> {
+        let Some(own) = &self.own_echo else { return Ok(vec![]) };
+        let suspects: BTreeSet<u16> = self
+            .echoes
+            .values()
+            .flat_map(|e| (0..self.n).filter(move |&i| e[i as usize] != own[i as usize]))
+            .collect();
+        if !suspects.is_empty() {
+            self.echo_dissenters = self.echoes.iter().filter(|(_, e)| *e != own).map(|(&m, _)| m).collect();
+            return Err(DriverError::Inconsistent { suspects: suspects.into_iter().collect() });
+        }
+        if self.r2_secret.is_none() && self.echoes.len() as u16 == self.n - 1 {
+            return self.run_round2(rng);
+        }
+        Ok(vec![])
     }
 
     fn ingest_round1<R: RngCore + CryptoRng>(
@@ -296,14 +512,12 @@ impl FrostDkgDriver {
         let package = frost::keys::dkg::round1::Package::deserialize(pkg)
             .map_err(|_| DriverError::BadPackage(from))?;
         self.r1_pkgs.insert(from_id, package);
+        self.r1_bytes.insert(from, pkg.to_vec());
         let _ = self.session.on_round1(from as usize, pkg.to_vec());
 
-        // When every member's round-1 package is in, run round 2 and emit the
-        // per-recipient addressed packages.
-        if self.r2_secret.is_none() && self.r1_pkgs.len() as u16 == self.n {
-            return self.run_round2(rng);
-        }
-        Ok(vec![])
+        // When every member's round-1 package is in, echo what was received; round 2 runs
+        // once every peer's echo agrees (R4).
+        self.maybe_echo(rng)
     }
 
     fn run_round2<R: RngCore + CryptoRng>(
@@ -318,8 +532,13 @@ impl FrostDkgDriver {
             .map(|(k, v)| (*k, v.clone()))
             .collect();
         let secret = self.r1_secret.take().ok_or(DriverError::BadCommittee)?;
-        let (r2_secret, r2_out) = frost::keys::dkg::part2(secret, &others)
-            .map_err(|e| DriverError::Frost(format!("part2: {e}")))?;
+        let (r2_secret, r2_out) = frost::keys::dkg::part2(secret, &others).map_err(|e| match e {
+            frost::Error::InvalidProofOfKnowledge { culprit } => match self.index_of(&culprit) {
+                Some(c) => self.bad_package(c, false),
+                None => DriverError::Frost(format!("part2: {e}")),
+            },
+            e => DriverError::Frost(format!("part2: {e}")),
+        })?;
         self.r2_secret = Some(r2_secret);
 
         // Send each recipient its addressed round-2 package.
@@ -332,7 +551,13 @@ impl FrostDkgDriver {
             let bytes = pkg
                 .serialize()
                 .map_err(|e| DriverError::Frost(format!("serialize r2: {e}")))?;
-            outs.push(Outbound::To(idx, self.wire(DKG_ROUND2, &bytes)));
+            if self.address_round2 {
+                let mut addressed = idx.to_le_bytes().to_vec();
+                addressed.extend_from_slice(&bytes);
+                outs.push(Outbound::To(idx, self.wire(DKG_ROUND2_TO, &addressed)));
+            } else {
+                outs.push(Outbound::To(idx, self.wire(DKG_ROUND2, &bytes)));
+            }
         }
         // Any round-2 packages that arrived early can now be finalized.
         outs.extend(self.try_finalize()?);
@@ -374,8 +599,13 @@ impl FrostDkgDriver {
             .collect();
         let r2_secret = self.r2_secret.as_ref().unwrap();
         let (key_package, pubkey_package) =
-            frost::keys::dkg::part3(r2_secret, &others_r1, &self.r2_to_me)
-                .map_err(|e| DriverError::Frost(format!("part3: {e}")))?;
+            frost::keys::dkg::part3(r2_secret, &others_r1, &self.r2_to_me).map_err(|e| match e {
+                frost::Error::InvalidSecretShare { culprit: Some(culprit) } => match self.index_of(&culprit) {
+                    Some(c) => self.bad_package(c, true),
+                    None => DriverError::Frost(format!("part3: {e}")),
+                },
+                e => DriverError::Frost(format!("part3: {e}")),
+            })?;
 
         let blob = key_package
             .serialize()
@@ -406,6 +636,81 @@ impl FrostDkgDriver {
             attempt: 0,
             from: self.self_index,
             body: SessionMsg::Round(encode_dkg_payload(round, package)),
+        }
+    }
+}
+
+/// Check a bad-key-generation-package accusation's evidence (guide R3), with `authenticate`
+/// checking each frame strictly as wire v2 (`canonical ‖ sig` → the message). Every frame
+/// must be authentic, from `accused`, Pgw, in `epoch`, and the first its round-1 package.
+/// - One frame: the package's proof of knowledge must fail (`part2` against throwaway
+///   packages of the same `threshold` reports the accused; a wrong commitment count is no
+///   proof).
+/// - Two frames: the second is the accused's `DKG_ROUND2_TO` of the same run; the secret
+///   share it carries must **fail** against the round-1 commitment.
+pub fn verify_bad_dkg_package(
+    evidence: &[u8],
+    accused: u16,
+    epoch: u64,
+    threshold: u16,
+    authenticate: &dyn Fn(&[u8]) -> Option<WireMsg>,
+) -> bool {
+    let Some(frames) = crate::slash::decode_frames(evidence) else { return false };
+    if frames.is_empty() || frames.len() > 2 || threshold < 2 {
+        return false;
+    }
+    let mut msgs = Vec::with_capacity(frames.len());
+    for (canonical, sig) in frames {
+        let mut b = canonical;
+        b.extend_from_slice(&sig);
+        match authenticate(&b) {
+            Some(m) if m.from == accused && m.leg == Leg::Pgw && m.epoch == epoch => msgs.push(m),
+            _ => return false,
+        }
+    }
+    let payload = |m: &WireMsg, round: u8| -> Option<Vec<u8>> {
+        let SessionMsg::Round(b) = &m.body else { return None };
+        let (r, rest) = decode_dkg_payload(b)?;
+        (r == round).then(|| rest.to_vec())
+    };
+    let Some(r1) = payload(&msgs[0], DKG_ROUND1).and_then(|b| frost::keys::dkg::round1::Package::deserialize(&b).ok()) else {
+        return false;
+    };
+    if r1.commitment().coefficients().len() != usize::from(threshold) {
+        return false;
+    }
+    let Ok(accused_id) = id_of(accused) else { return false };
+    match msgs.get(1) {
+        None => {
+            // Throwaway members around the accused, with the same threshold.
+            let others: Vec<Id> = (0u16..).filter(|&i| i != accused).take(usize::from(threshold) - 1).filter_map(|i| id_of(i).ok()).collect();
+            let Some((&me, rest)) = others.split_first() else { return false };
+            let mut rng = rand_core::OsRng;
+            let Ok((secret, _)) = frost::keys::dkg::part1(me, threshold, threshold, &mut rng) else { return false };
+            let mut packages = BTreeMap::from([(accused_id, r1)]);
+            for &id in rest {
+                let Ok((_, p)) = frost::keys::dkg::part1(id, threshold, threshold, &mut rng) else { return false };
+                packages.insert(id, p);
+            }
+            matches!(
+                frost::keys::dkg::part2(secret, &packages),
+                Err(frost::Error::InvalidProofOfKnowledge { culprit }) if culprit == accused_id
+            )
+        }
+        Some(r2) => {
+            if r2.payload_hash != msgs[0].payload_hash || r2.attempt != msgs[0].attempt {
+                return false;
+            }
+            let Some(body) = payload(r2, DKG_ROUND2_TO) else { return false };
+            let Some((to, package)) = body.split_first_chunk::<2>() else { return false };
+            let recipient = u16::from_le_bytes(*to);
+            let (Ok(recipient_id), Ok(p)) = (id_of(recipient), frost::keys::dkg::round2::Package::deserialize(package)) else {
+                return false;
+            };
+            if recipient == accused {
+                return false;
+            }
+            frost::keys::SecretShare::new(recipient_id, *p.signing_share(), r1.commitment().clone()).verify().is_err()
         }
     }
 }
@@ -463,6 +768,152 @@ where
     Ok((vk, kp, pk))
 }
 
+/// How long a member that proved a bad package waits for t+1 signatures on its accusation.
+pub const ACCUSER_WINDOW: Duration = Duration::from_secs(60);
+/// How long a member that finished the run stays on the mesh to co-sign one.
+pub const CO_SIGN_WINDOW: Duration = Duration::from_secs(15);
+/// How often a member's own accusations are sent again within the window.
+pub const ACCUSATION_RESEND: Duration = Duration::from_secs(5);
+
+/// In-run accusations of a bad key-generation package (guide R3): a key-generation mesh
+/// exists only for the run, so the t+1 signatures are collected on it before it closes.
+pub struct DkgAccusations<'a> {
+    pub collector: &'a mut crate::accuse::Collector,
+    /// This node's own check of an accusation: scheme Pgw, check 2, kind 2, this committee's
+    /// epoch, height and round height, and [`verify_bad_dkg_package`] on its evidence.
+    pub check: &'a dyn Fn(&crate::slash::SlashReport) -> bool,
+    pub accuser_window: Duration,
+    pub co_sign_window: Duration,
+    pub resend: Duration,
+}
+
+impl<'a> DkgAccusations<'a> {
+    pub fn new(collector: &'a mut crate::accuse::Collector, check: &'a dyn Fn(&crate::slash::SlashReport) -> bool) -> Self {
+        DkgAccusations { collector, check, accuser_window: ACCUSER_WINDOW, co_sign_window: CO_SIGN_WINDOW, resend: ACCUSATION_RESEND }
+    }
+}
+
+/// The report this node makes of its own run's bad-package proof, if any.
+pub fn bad_package_report(committee: &CommitteeView, error: &DriverError) -> Option<crate::slash::SlashReport> {
+    let DriverError::BadKeyPackage { culprit, proof: Some(proof) } = error else { return None };
+    Some(crate::slash::SlashReport::with_evidence(
+        crate::slash::Scheme::Pgw,
+        crate::slash::FailingCheck::InvalidDkgPackage,
+        *culprit,
+        committee.epoch,
+        committee.height,
+        committee.round_height,
+        crate::slash::evidence_kind::BUNDLE,
+        proof.clone(),
+    ))
+}
+
+/// This node's own check of another member's bad-package accusation (guide R3): scheme Pgw,
+/// check 2, kind 2, this committee's epoch, height and round height, and the evidence proves
+/// it (`authenticate` checks each frame strictly as wire v2).
+pub fn check_bad_package_accusation(
+    committee: &CommitteeView,
+    report: &crate::slash::SlashReport,
+    authenticate: &dyn Fn(&[u8]) -> Option<WireMsg>,
+) -> bool {
+    use crate::slash::{evidence_kind, FailingCheck, Scheme};
+    let Some(ev) = &report.evidence else { return false };
+    report.scheme == Scheme::Pgw
+        && report.failing_check == FailingCheck::InvalidDkgPackage
+        && ev.kind == evidence_kind::BUNDLE
+        && report.epoch == committee.epoch
+        && report.height == committee.height
+        && report.round_height == committee.round_height
+        && verify_bad_dkg_package(&ev.bytes, report.accused_index, committee.epoch, committee.threshold as u16, authenticate)
+}
+
+/// [`run_over_transport_capture`], then, over wire v2 with `accusations` given, the in-run
+/// accusation exchange (guide R3): a member whose run proved a bad package accuses and waits
+/// up to `accuser_window` for t+1 signatures; a member that finished stays `co_sign_window`
+/// to co-sign. Own accusations are sent again every `resend`, and once more on completion.
+/// Returns the run's result and the reports that reached t+1 signatures.
+pub fn run_over_transport_with_accusations<T, R>(
+    committee: &CommitteeView,
+    self_index: u16,
+    key_generation: u32,
+    transport: &mut T,
+    rng: &mut R,
+    timeout: Duration,
+    accusations: Option<DkgAccusations<'_>>,
+) -> (Result<([u8; 32], Vec<u8>, Vec<u8>), DriverError>, Vec<crate::slash::SignedSlashReport>)
+where
+    T: SessionTransport,
+    R: RngCore + CryptoRng,
+{
+    let result = run_over_transport_capture(committee, self_index, key_generation, transport, rng, timeout);
+    let Some(acc) = accusations else { return (result, vec![]) };
+    if !transport.sends_v2() {
+        return (result, vec![]);
+    }
+    let window = match &result {
+        Ok(_) => acc.co_sign_window,
+        Err(e) => match bad_package_report(committee, e).and_then(|r| acc.collector.accuse(r)) {
+            Some(_) => acc.accuser_window,
+            None => return (result, vec![]),
+        },
+    };
+    let mut acc = acc;
+    let reports = exchange_accusations(&mut crate::wire::Budgeted::new(transport), committee, self_index, &mut acc, window);
+    (result, reports)
+}
+
+/// Send this node's accusations, co-sign the ones its own check holds, and hand out the
+/// reports that reach t+1 signatures, for `window`. Ends early once a report completed and
+/// none of this node's own is still waiting.
+pub fn exchange_accusations<T: SessionTransport + ?Sized>(
+    transport: &mut T,
+    committee: &CommitteeView,
+    self_index: u16,
+    acc: &mut DkgAccusations<'_>,
+    window: Duration,
+) -> Vec<crate::slash::SignedSlashReport> {
+    use crate::accuse::{Absorbed, Accusation};
+    let send = |t: &mut T, a: &Accusation| {
+        crate::wire::note_send_failure("dkg: accusation", t.broadcast(&a.to_wire(committee.epoch, self_index)));
+    };
+    let deadline = Instant::now() + window;
+    let mut next_send = Instant::now();
+    let mut done = Vec::new();
+    loop {
+        let now = Instant::now();
+        if now >= next_send {
+            for a in acc.collector.own_accusations() {
+                send(transport, &a);
+            }
+            next_send = now + acc.resend;
+        }
+        match transport.poll() {
+            Ok(Some(msg)) => {
+                if let SessionMsg::SlashAccuseSig(body) = &msg.body {
+                    if let Some(a) = Accusation::decode(body) {
+                        if let Absorbed::Recorded(Some(own)) = acc.collector.absorb(&a, committee, acc.check) {
+                            send(transport, &own);
+                        }
+                    }
+                }
+            }
+            Ok(None) | Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+        let mine = acc.collector.own_accusations();
+        let complete = acc.collector.take_complete(committee);
+        if !complete.is_empty() {
+            // Once more, so the members still collecting complete too.
+            for a in mine.iter().filter(|a| complete.iter().any(|c| c.report == a.report)) {
+                send(transport, a);
+            }
+            done.extend(complete);
+        }
+        if (!done.is_empty() && acc.collector.own_accusations().is_empty()) || Instant::now() >= deadline {
+            return done;
+        }
+    }
+}
+
 /// Shared driver loop: begin the ceremony, pump [`FrostDkgDriver`] steps over the
 /// transport until complete or `timeout` elapses, and return the finished driver.
 fn drive_to_completion<T, R>(
@@ -493,29 +944,120 @@ where
     R: RngCore + CryptoRng,
 {
     let (mut driver, first) = FrostDkgDriver::begin(committee, self_index, key_generation, rng)?;
+    driver.set_address_round2(transport.sends_v2());
+    let result = match drive_rounds(&mut driver, transport, rng, timeout, first) {
+        // Members saw different round-1 packages: look for the sender's two signed versions
+        // before giving up (guide R4).
+        Err(DriverError::Inconsistent { suspects }) => {
+            Err(dkg_evidence_exchange(&mut driver, transport, &suspects, EVIDENCE_EXCHANGE)
+                .unwrap_or(DriverError::Inconsistent { suspects }))
+        }
+        r => r,
+    };
+    // The other members may still be listening for the version they lack: show them both.
+    if let Err(DriverError::Equivocated(c)) = &result {
+        forward_to_members(transport, driver.self_index, &[c.first.clone(), c.second.clone()]);
+    }
+    result.map(|()| driver)
+}
+
+/// One received message: a `Forward` is evidence only (its inner frame checked against its
+/// own sender's signature); anything else is the driver's.
+fn take_dkg_message<T: SessionTransport, R: RngCore + CryptoRng>(
+    driver: &mut FrostDkgDriver,
+    transport: &mut T,
+    msg: &WireMsg,
+    frame: Option<&SignedFrame>,
+    rng: &mut R,
+    deadline: Instant,
+) -> Result<(), DriverError> {
+    if let SessionMsg::Forward(inner) = &msg.body {
+        if let Some((m, f)) = transport.verify_forwarded(inner) {
+            driver.observe(&m, &f)?;
+        }
+        return Ok(());
+    }
+    let outs = driver.on_signed(msg, frame, rng)?;
+    send_all(transport, outs, deadline)
+}
+
+fn drive_rounds<T, R>(
+    driver: &mut FrostDkgDriver,
+    transport: &mut T,
+    rng: &mut R,
+    timeout: Duration,
+    first: Vec<Outbound>,
+) -> Result<(), DriverError>
+where
+    T: SessionTransport,
+    R: RngCore + CryptoRng,
+{
     let deadline = Instant::now() + timeout;
-    let early = connection_barrier(&driver, transport, timeout)?;
+    let early = connection_barrier(driver, transport, timeout)?;
     send_all(transport, first, deadline)?;
-    for msg in early {
-        let outs = driver.on_wire(&msg, rng)?;
-        send_all(transport, outs, deadline)?;
+    for (msg, frame) in early {
+        take_dkg_message(driver, transport, &msg, frame.as_ref(), rng, deadline)?;
     }
 
     while !driver.is_complete() {
         if Instant::now() >= deadline {
             return Err(DriverError::Timeout);
         }
-        match transport.poll() {
-            Ok(Some(msg)) => {
-                let outs = driver.on_wire(&msg, rng)?;
-                send_all(transport, outs, deadline)?;
-            }
+        match transport.poll_signed() {
+            Ok(Some((msg, frame))) => take_dkg_message(driver, transport, &msg, frame.as_ref(), rng, deadline)?,
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
             // A single dropped/garbled/forged frame must not abort the ceremony.
             Err(_) => std::thread::sleep(Duration::from_millis(20)),
         }
     }
-    Ok(driver)
+    Ok(())
+}
+
+/// Send each signed frame, as a `Forward`, to every other member (best effort: the evidence
+/// exchange is a window, not a round). Only over wire v2.
+fn forward_to_members<T: SessionTransport>(transport: &mut T, self_index: u16, frames: &[SignedFrame]) {
+    if !transport.sends_v2() {
+        return;
+    }
+    for f in frames {
+        let Some(inner) = f.msg() else { continue };
+        let m = WireMsg { from: self_index, body: SessionMsg::Forward(f.wire_bytes()), ..inner };
+        crate::wire::note_send_failure("dkg: evidence forward", transport.broadcast(&m));
+    }
+}
+
+/// Forward the held round-1 packages of `suspects` and the echoes that disagreed, then listen
+/// `window` for a second version of any of them (sent directly or forwarded). Returns the
+/// proof, if one came. Only over wire v2: a v1 frame is no evidence.
+fn dkg_evidence_exchange<T: SessionTransport>(
+    driver: &mut FrostDkgDriver,
+    transport: &mut T,
+    suspects: &[u16],
+    window: Duration,
+) -> Option<DriverError> {
+    if !transport.sends_v2() {
+        return None;
+    }
+    forward_to_members(transport, driver.self_index, &driver.held_evidence(suspects));
+    let end = Instant::now() + window;
+    while Instant::now() < end {
+        match transport.poll_signed() {
+            Ok(Some((msg, frame))) => {
+                let r = match &msg.body {
+                    SessionMsg::Forward(inner) => match transport.verify_forwarded(inner) {
+                        Some((m, f)) => driver.observe(&m, &f),
+                        None => Ok(()),
+                    },
+                    _ => frame.as_ref().map_or(Ok(()), |f| driver.observe(&msg, f)),
+                };
+                if let Err(e @ DriverError::Equivocated(_)) = r {
+                    return Some(e);
+                }
+            }
+            _ => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    None
 }
 
 /// Wait until every peer has been heard from before round 1 goes out. Each round package
@@ -527,12 +1069,12 @@ fn connection_barrier<T: SessionTransport>(
     driver: &FrostDkgDriver,
     transport: &mut T,
     timeout: Duration,
-) -> Result<Vec<WireMsg>, DriverError> {
+) -> Result<Vec<(WireMsg, Option<SignedFrame>)>, DriverError> {
     let hello = driver.wire(DKG_HELLO, &[]);
     let mut failures = crate::wire::BarrierSendFailures::default();
     let mut seen: BTreeSet<u16> = BTreeSet::new();
     let mut early = Vec::new();
-    let take = |msg: WireMsg, seen: &mut BTreeSet<u16>, early: &mut Vec<WireMsg>| {
+    let take = |(msg, frame): (WireMsg, Option<SignedFrame>), seen: &mut BTreeSet<u16>, early: &mut Vec<(WireMsg, Option<SignedFrame>)>| {
         if msg.leg != Leg::Pgw || msg.epoch != driver.epoch || msg.payload_hash != driver.payload_hash {
             return;
         }
@@ -544,13 +1086,13 @@ fn connection_barrier<T: SessionTransport>(
             _ => false,
         };
         if !is_hello {
-            early.push(msg);
+            early.push((msg, frame));
         }
     };
     let barrier_deadline = Instant::now() + timeout.min(Duration::from_secs(60));
     loop {
         crate::wire::note_barrier_send(&mut failures, transport.broadcast(&hello));
-        while let Ok(Some(msg)) = transport.poll() {
+        while let Ok(Some(msg)) = transport.poll_signed() {
             take(msg, &mut seen, &mut early);
         }
         if seen.len() as u16 >= driver.n - 1 {
@@ -568,7 +1110,7 @@ fn connection_barrier<T: SessionTransport>(
     // A peer still in its own barrier needs our HELLO too (our round 1 also counts).
     for _ in 0..3 {
         crate::wire::note_barrier_send(&mut failures, transport.broadcast(&hello));
-        while let Ok(Some(msg)) = transport.poll() {
+        while let Ok(Some(msg)) = transport.poll_signed() {
             take(msg, &mut seen, &mut early);
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -843,12 +1385,17 @@ pub mod live {
     /// `use_curve` toggles the ZMQ CURVE channel: `true` encrypts + pins by x25519
     /// key; `false` runs plain sockets (libzmq without CURVE). Per-message ed25519
     /// authentication (S4) is always on either way.
+    ///
+    /// `wire` is what each frame's signature binds to (guide 3.3): a signing mesh passes the
+    /// committee's key ids, a key-generation mesh [`key_generation_wire`]. With the process
+    /// wire off it is plain v1.
     pub fn assemble_mesh(
         committee: &CommitteeView,
         self_index: u16,
         identity: &MeshIdentity,
         peers: &[PeerTransportAddr],
         use_curve: bool,
+        wire: crate::wire_auth::WireCtx,
     ) -> Result<OmqPeerTransport, DriverError> {
         let mut mesh_peers = Vec::with_capacity(peers.len());
         for p in peers {
@@ -878,8 +1425,15 @@ pub mod live {
             Box::new(LibsodiumEd25519),
             committee,
         )
-        .ok_or_else(|| DriverError::Transport("committee has no signer_keys".into()))?;
+        .ok_or_else(|| DriverError::Transport("committee has no signer_keys".into()))?
+        .with_wire(wire);
         Ok(transport.with_auth(auth))
+    }
+
+    /// The wire context of a key-generation mesh: the process's mode, both legs `NO_KEY_ID`
+    /// (there is no key yet).
+    pub fn key_generation_wire() -> Result<crate::wire_auth::WireCtx, DriverError> {
+        crate::wire_auth::WireCtx::for_key_generation().map_err(DriverError::Transport)
     }
 
     /// Assemble the authenticated mesh and run the FROST (`Pgw`) DKG to completion.
@@ -899,7 +1453,7 @@ pub mod live {
         S: ShareStore,
         R: RngCore + CryptoRng,
     {
-        let mut transport = assemble_mesh(committee, self_index, identity, peers, use_curve)?;
+        let mut transport = assemble_mesh(committee, self_index, identity, peers, use_curve, key_generation_wire()?)?;
         super::run_over_transport(
             committee,
             self_index,
@@ -928,7 +1482,7 @@ pub mod live {
     where
         R: RngCore + CryptoRng,
     {
-        let mut transport = assemble_mesh(committee, self_index, identity, peers, use_curve)?;
+        let mut transport = assemble_mesh(committee, self_index, identity, peers, use_curve, key_generation_wire()?)?;
         super::run_over_transport_capture(
             committee,
             self_index,
@@ -937,6 +1491,34 @@ pub mod live {
             rng,
             timeout,
         )
+    }
+
+    /// [`run_live_capture`], keeping the mesh open afterwards for the in-run accusation
+    /// exchange (guide R3) when `accusations` is given and the mesh speaks wire v2.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_live_capture_with_accusations<R>(
+        committee: &CommitteeView,
+        self_index: u16,
+        key_generation: u32,
+        identity: &MeshIdentity,
+        peers: &[PeerTransportAddr],
+        use_curve: bool,
+        rng: &mut R,
+        timeout: Duration,
+        accusations: Option<super::DkgAccusations<'_>>,
+    ) -> (Result<([u8; 32], Vec<u8>, Vec<u8>), DriverError>, Vec<crate::slash::SignedSlashReport>)
+    where
+        R: RngCore + CryptoRng,
+    {
+        let wire = match key_generation_wire() {
+            Ok(w) => w,
+            Err(e) => return (Err(e), vec![]),
+        };
+        let mut transport = match assemble_mesh(committee, self_index, identity, peers, use_curve, wire) {
+            Ok(t) => t,
+            Err(e) => return (Err(e), vec![]),
+        };
+        super::run_over_transport_with_accusations(committee, self_index, key_generation, &mut transport, rng, timeout, accusations)
     }
 }
 
@@ -1458,5 +2040,613 @@ mod tests {
         let mut quiet = Flood(5);
         let r: Result<(), DriverError> = with_frame_budget(&mut quiet, |_| Err(DriverError::Timeout));
         assert_eq!(r, Err(DriverError::Timeout));
+    }
+
+    // ---- Echo round and slashing (guide R4) ----
+
+    use crate::coordinator::test_support::{mock_frame, mock_verify_frame};
+    use crate::detect::CHECK_EQUIVOCATED_COMMITMENT;
+
+    /// A valid round-1 package for member `index` other than the one it sent.
+    fn other_round1(c: &CommitteeView, index: u16) -> Vec<u8> {
+        let (_, pkg) = frost::keys::dkg::part1(id_of(index).unwrap(), c.members.len() as u16, c.threshold as u16, rand::rngs::OsRng)
+            .unwrap();
+        encode_dkg_payload(DKG_ROUND1, &pkg.serialize().unwrap())
+    }
+
+    /// Member 2 of 4 sends a different (valid) round-1 package to the odd members. Round 2
+    /// must not start anywhere, and every member names member 2.
+    #[test]
+    fn a_split_round1_is_caught_by_the_echo() {
+        ensure_init().unwrap();
+        let (n, cheater) = (4u16, 2u16);
+        let c = committee(n, 3);
+        let mut rng = rand::rngs::OsRng;
+        let alt = other_round1(&c, cheater);
+        let mut drivers = Vec::new();
+        let mut bus = Bus::new(n);
+        for i in 0..n {
+            let (d, first) = FrostDkgDriver::begin(&c, i, 0, &mut rng).unwrap();
+            if i == cheater {
+                let Outbound::Broadcast(real) = &first[0] else { panic!() };
+                for p in (0..n).filter(|&p| p != cheater) {
+                    let mut m = real.clone();
+                    if p % 2 == 1 {
+                        m.body = SessionMsg::Round(alt.clone());
+                    }
+                    bus.inboxes[p as usize].push_back(m);
+                }
+            } else {
+                bus.route(i, first);
+            }
+            drivers.push(d);
+        }
+        let mut failed: BTreeMap<u16, DriverError> = BTreeMap::new();
+        for _ in 0..20 {
+            for i in 0..n {
+                while let Some(msg) = bus.inboxes[i as usize].pop_front() {
+                    if failed.contains_key(&i) {
+                        continue;
+                    }
+                    match drivers[i as usize].on_wire(&msg, &mut rng) {
+                        Ok(outs) => bus.route(i, outs),
+                        Err(e) => {
+                            failed.insert(i, e);
+                        }
+                    }
+                }
+            }
+        }
+        for i in (0..n).filter(|&i| i != cheater) {
+            assert_eq!(failed.get(&i), Some(&DriverError::Inconsistent { suspects: vec![cheater] }), "member {i}");
+            assert!(drivers[i as usize].r2_secret.is_none(), "member {i} must not start round 2");
+            assert!(!drivers[i as usize].is_complete());
+        }
+    }
+
+    /// A threaded wire-v2 mesh (mock signatures): what `cheater` sends as its round-1 package
+    /// to odd members is `alt` instead, signed like any frame.
+    #[derive(Clone)]
+    struct SplitMesh {
+        inboxes: std::sync::Arc<Vec<std::sync::Mutex<VecDeque<(WireMsg, SignedFrame)>>>>,
+        cheater: u16,
+        alt: Vec<u8>,
+    }
+    struct SplitEp {
+        mesh: SplitMesh,
+        me: u16,
+    }
+    impl SessionTransport for SplitEp {
+        fn broadcast(&mut self, msg: &WireMsg) -> Result<(), crate::wire::MeshError> {
+            let (n, me) = (self.mesh.inboxes.len() as u16, self.me);
+            for p in (0..n).filter(|&p| p != me) {
+                self.send_to(p, msg)?;
+            }
+            Ok(())
+        }
+        fn send_to(&mut self, peer: u16, msg: &WireMsg) -> Result<(), crate::wire::MeshError> {
+            let mut m = msg.clone();
+            let round1 = matches!(&m.body, SessionMsg::Round(b) if b.first() == Some(&DKG_ROUND1));
+            if self.me == self.mesh.cheater && peer % 2 == 1 && round1 {
+                m.body = SessionMsg::Round(self.mesh.alt.clone());
+            }
+            let f = mock_frame(self.me, &m);
+            self.mesh.inboxes[peer as usize].lock().unwrap().push_back((m, f));
+            Ok(())
+        }
+        fn poll(&mut self) -> Result<Option<WireMsg>, crate::wire::MeshError> {
+            Ok(self.poll_signed()?.map(|(m, _)| m))
+        }
+        fn poll_signed(&mut self) -> Result<Option<(WireMsg, Option<SignedFrame>)>, crate::wire::MeshError> {
+            Ok(self.mesh.inboxes[self.me as usize].lock().unwrap().pop_front().map(|(m, f)| (m, Some(f))))
+        }
+        fn verify_forwarded(&self, inner: &[u8]) -> Option<(WireMsg, SignedFrame)> {
+            mock_verify_frame(inner)
+        }
+        fn sends_v2(&self) -> bool {
+            true
+        }
+    }
+
+    /// Over wire v2 the echo's suspect is proven: the members exchange the signed round-1
+    /// packages they hold, and every honest member ends with member 2's two versions.
+    #[test]
+    fn a_split_round1_is_proven_by_the_evidence_exchange() {
+        ensure_init().unwrap();
+        let (n, cheater) = (4u16, 2u16);
+        let c = committee(n, 3);
+        let mesh = SplitMesh {
+            inboxes: std::sync::Arc::new((0..n).map(|_| std::sync::Mutex::new(VecDeque::new())).collect()),
+            cheater,
+            alt: other_round1(&c, cheater),
+        };
+        let handles: Vec<_> = (0..n)
+            .map(|i| {
+                let (c, mut ep) = (c.clone(), SplitEp { mesh: mesh.clone(), me: i });
+                std::thread::spawn(move || {
+                    let mut rng = rand::rngs::OsRng;
+                    (i, run_over_transport_capture(&c, i, 0, &mut ep, &mut rng, Duration::from_secs(30)).map(|r| r.0))
+                })
+            })
+            .collect();
+        let results: BTreeMap<u16, _> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for i in (0..n).filter(|&i| i != cheater) {
+            match &results[&i] {
+                Err(DriverError::Equivocated(conflict)) => {
+                    assert_eq!(conflict.accused, cheater, "member {i}");
+                    assert_eq!(conflict.check, CHECK_EQUIVOCATED_COMMITMENT);
+                    assert_eq!(conflict.leg, Leg::Pgw);
+                    assert_ne!(conflict.first.canonical, conflict.second.canonical);
+                }
+                other => panic!("member {i}: expected the proof against member {cheater}, got {other:?}"),
+            }
+        }
+    }
+
+    /// A member that sends two different echoes (R4 echo, check 7) is proven by them: the
+    /// members whose echo check fails forward the echoes that disagreed, and a member that
+    /// holds the other version ends with both. Every honest member then holds the proof.
+    #[test]
+    fn a_split_echo_is_proven_by_the_evidence_exchange() {
+        ensure_init().unwrap();
+        let (n, cheater) = (4u16, 2u16);
+        let c = committee(n, 3);
+        // Odd members get an echo whose hash of member 0's round-1 package is wrong.
+        let tamper: Tamper = std::sync::Arc::new(move |from, to, m: &mut WireMsg| {
+            if from == cheater && to % 2 == 1 {
+                if let SessionMsg::Round(b) = &mut m.body {
+                    if b.first() == Some(&DKG_ECHO) {
+                        b[1] ^= 0x01;
+                    }
+                }
+            }
+        });
+        let results = run_tampered(&c, cheater, Duration::from_secs(8), tamper);
+        for i in (0..n).filter(|&i| i != cheater) {
+            match &results[&i] {
+                Err(DriverError::Equivocated(conflict)) => {
+                    assert_eq!(conflict.accused, cheater, "member {i}");
+                    assert_eq!(conflict.check, crate::detect::CHECK_CONFLICTING_ECHOES, "member {i}");
+                    assert_eq!(conflict.leg, Leg::Pgw);
+                    assert_ne!(conflict.first.canonical, conflict.second.canonical);
+                }
+                other => panic!("member {i}: expected the echo proof against member {cheater}, got {other:?}"),
+            }
+        }
+    }
+
+    // ---- Bad key-generation packages (guide R3) ----
+
+    type Tamper = std::sync::Arc<dyn Fn(u16, u16, &mut WireMsg) + Send + Sync>;
+
+    /// A threaded wire-v2 mesh (mock signatures) where `tamper(from, to, msg)` may rewrite a
+    /// message before it is signed: the signature is the sender's, as a cheater's would be.
+    #[derive(Clone)]
+    struct TamperMesh {
+        inboxes: std::sync::Arc<Vec<std::sync::Mutex<VecDeque<(WireMsg, SignedFrame)>>>>,
+        tamper: Tamper,
+    }
+    struct TamperEp {
+        mesh: TamperMesh,
+        me: u16,
+    }
+    impl SessionTransport for TamperEp {
+        fn broadcast(&mut self, msg: &WireMsg) -> Result<(), crate::wire::MeshError> {
+            let (n, me) = (self.mesh.inboxes.len() as u16, self.me);
+            for p in (0..n).filter(|&p| p != me) {
+                self.send_to(p, msg)?;
+            }
+            Ok(())
+        }
+        fn send_to(&mut self, peer: u16, msg: &WireMsg) -> Result<(), crate::wire::MeshError> {
+            let mut m = msg.clone();
+            (self.mesh.tamper)(self.me, peer, &mut m);
+            let f = mock_frame(self.me, &m);
+            self.mesh.inboxes[peer as usize].lock().unwrap().push_back((m, f));
+            Ok(())
+        }
+        fn poll(&mut self) -> Result<Option<WireMsg>, crate::wire::MeshError> {
+            Ok(self.poll_signed()?.map(|(m, _)| m))
+        }
+        fn poll_signed(&mut self) -> Result<Option<(WireMsg, Option<SignedFrame>)>, crate::wire::MeshError> {
+            Ok(self.mesh.inboxes[self.me as usize].lock().unwrap().pop_front().map(|(m, f)| (m, Some(f))))
+        }
+        fn verify_forwarded(&self, inner: &[u8]) -> Option<(WireMsg, SignedFrame)> {
+            mock_verify_frame(inner)
+        }
+        fn sends_v2(&self) -> bool {
+            true
+        }
+    }
+
+    /// Run the DKG over a [`TamperMesh`]; `cheater` gives up after `cheater_timeout`.
+    fn run_tampered(
+        c: &CommitteeView,
+        cheater: u16,
+        cheater_timeout: Duration,
+        tamper: Tamper,
+    ) -> BTreeMap<u16, Result<(), DriverError>> {
+        let n = c.members.len() as u16;
+        let mesh = TamperMesh { inboxes: std::sync::Arc::new((0..n).map(|_| std::sync::Mutex::new(VecDeque::new())).collect()), tamper };
+        let handles: Vec<_> = (0..n)
+            .map(|i| {
+                let (c, mut ep) = (c.clone(), TamperEp { mesh: mesh.clone(), me: i });
+                let timeout = if i == cheater { cheater_timeout } else { Duration::from_secs(30) };
+                std::thread::spawn(move || {
+                    let mut rng = rand::rngs::OsRng;
+                    (i, run_over_transport_capture(&c, i, 0, &mut ep, &mut rng, timeout).map(|_| ()))
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    }
+
+    fn authenticate(b: &[u8]) -> Option<WireMsg> {
+        mock_verify_frame(b).map(|(m, _)| m)
+    }
+
+    /// `index`'s round-1 package with the proof of knowledge of another of its packages.
+    fn bad_proof_round1(c: &CommitteeView, index: u16) -> Vec<u8> {
+        let part1 = || frost::keys::dkg::part1(id_of(index).unwrap(), c.members.len() as u16, c.threshold as u16, rand::rngs::OsRng).unwrap().1;
+        let (a, b) = (part1(), part1());
+        let bad = frost::keys::dkg::round1::Package::new(a.commitment().clone(), *b.proof_of_knowledge());
+        encode_dkg_payload(DKG_ROUND1, &bad.serialize().unwrap())
+    }
+
+    /// Member 2 of 4 sends everyone a round-1 package whose proof of knowledge fails. Every
+    /// honest member names member 2 with its signed package, and the proof checks.
+    #[test]
+    fn a_bad_proof_of_knowledge_is_proven_with_the_signed_package() {
+        ensure_init().unwrap();
+        let (n, cheater) = (4u16, 2u16);
+        let c = committee(n, 3);
+        let bad = bad_proof_round1(&c, cheater);
+        // A consistent cheater: everyone gets the bad package, and its echo vouches for it.
+        let bad_hash = crate::coordinator::sha256(&bad[1..]);
+        let tamper: Tamper = std::sync::Arc::new(move |from, _to, m: &mut WireMsg| {
+            let SessionMsg::Round(b) = &mut m.body else { return };
+            if from != cheater {
+                return;
+            }
+            match b.first() {
+                Some(&DKG_ROUND1) => *b = bad.clone(),
+                Some(&DKG_ECHO) => {
+                    let at = 1 + 32 * usize::from(cheater);
+                    b[at..at + 32].copy_from_slice(&bad_hash);
+                }
+                _ => {}
+            }
+        });
+        let results = run_tampered(&c, cheater, Duration::from_secs(3), tamper);
+        for i in (0..n).filter(|&i| i != cheater) {
+            match &results[&i] {
+                Err(DriverError::BadKeyPackage { culprit, proof: Some(proof) }) => {
+                    assert_eq!(*culprit, cheater, "member {i}");
+                    assert!(verify_bad_dkg_package(proof, cheater, c.epoch, c.threshold as u16, &authenticate), "member {i}");
+                    // Not against another member, another epoch, or another threshold.
+                    assert!(!verify_bad_dkg_package(proof, 1, c.epoch, c.threshold as u16, &authenticate));
+                    assert!(!verify_bad_dkg_package(proof, cheater, c.epoch + 1, c.threshold as u16, &authenticate));
+                    assert!(!verify_bad_dkg_package(proof, cheater, c.epoch, c.threshold as u16 + 1, &authenticate));
+                }
+                other => panic!("member {i}: expected member {cheater}'s bad package, got {other:?}"),
+            }
+        }
+    }
+
+    /// An honest member's signed round-1 package is no proof.
+    #[test]
+    fn a_valid_round1_package_is_not_proof() {
+        ensure_init().unwrap();
+        let c = committee(4, 3);
+        let mut rng = rand::rngs::OsRng;
+        let (_, first) = FrostDkgDriver::begin(&c, 1, 0, &mut rng).unwrap();
+        let Outbound::Broadcast(r1) = &first[0] else { panic!() };
+        let proof = crate::slash::encode_frames(&[&mock_frame(1, r1)]);
+        assert!(!verify_bad_dkg_package(&proof, 1, c.epoch, c.threshold as u16, &authenticate));
+    }
+
+    /// Member 2 of 4 sends member 1 a secret share that fails against its commitment. Member
+    /// 1 names member 2 with its signed round-1 package and the round 2 addressed to member
+    /// 1; the others finish, since their shares were good.
+    #[test]
+    fn a_bad_secret_share_is_proven_with_the_signed_messages() {
+        ensure_init().unwrap();
+        let (n, cheater, victim) = (4u16, 2u16, 1u16);
+        let c = committee(n, 3);
+        let tamper: Tamper = std::sync::Arc::new(move |from, to, m: &mut WireMsg| {
+            let SessionMsg::Round(b) = &m.body else { return };
+            if from != cheater || to != victim || b.first() != Some(&DKG_ROUND2_TO) {
+                return;
+            }
+            let pkg = frost::keys::dkg::round2::Package::deserialize(&b[3..]).unwrap();
+            let mut share = pkg.signing_share().serialize();
+            share[0] ^= 1;
+            let wrong = frost::keys::dkg::round2::Package::new(frost::keys::SigningShare::deserialize(&share).unwrap());
+            let mut body = b[..3].to_vec();
+            body.extend_from_slice(&wrong.serialize().unwrap());
+            m.body = SessionMsg::Round(body);
+        });
+        let results = run_tampered(&c, cheater, Duration::from_secs(30), tamper);
+        match &results[&victim] {
+            Err(DriverError::BadKeyPackage { culprit, proof: Some(proof) }) => {
+                assert_eq!(*culprit, cheater);
+                assert_eq!(crate::slash::decode_frames(proof).map(|f| f.len()), Some(2));
+                assert!(verify_bad_dkg_package(proof, cheater, c.epoch, c.threshold as u16, &authenticate));
+                assert!(!verify_bad_dkg_package(proof, 3, c.epoch, c.threshold as u16, &authenticate));
+            }
+            other => panic!("expected member {cheater}'s bad share, got {other:?}"),
+        }
+        for i in (0..n).filter(|&i| i != victim) {
+            assert_eq!(results[&i], Ok(()), "member {i}");
+        }
+    }
+
+    /// A valid secret share is no proof, nor is a round 2 addressed to its own sender.
+    #[test]
+    fn a_valid_secret_share_is_not_proof() {
+        ensure_init().unwrap();
+        let c = committee(3, 2);
+        let mut rng = rand::rngs::OsRng;
+        let mut drivers = Vec::new();
+        let mut bus = Bus::new(3);
+        let mut r1_of_0 = None;
+        for i in 0..3u16 {
+            let (mut d, first) = FrostDkgDriver::begin(&c, i, 0, &mut rng).unwrap();
+            d.set_address_round2(true);
+            if i == 0 {
+                let Outbound::Broadcast(m) = &first[0] else { panic!() };
+                r1_of_0 = Some(m.clone());
+            }
+            bus.route(i, first);
+            drivers.push(d);
+        }
+        let mut share_for_1 = None;
+        for _ in 0..10 {
+            for i in 0..3u16 {
+                while let Some(msg) = bus.inboxes[i as usize].pop_front() {
+                    let outs = drivers[i as usize].on_wire(&msg, &mut rng).unwrap();
+                    for o in &outs {
+                        if let (0, Outbound::To(1, m)) = (i, o) {
+                            share_for_1 = Some(m.clone());
+                        }
+                    }
+                    bus.route(i, outs);
+                }
+            }
+        }
+        let (r1, r2) = (r1_of_0.unwrap(), share_for_1.expect("member 0 sent member 1 its share"));
+        let proof = crate::slash::encode_frames(&[&mock_frame(0, &r1), &mock_frame(0, &r2)]);
+        assert!(!verify_bad_dkg_package(&proof, 0, c.epoch, c.threshold as u16, &authenticate));
+        // Readdressed to member 0 itself (and so failing against nothing it could be checked
+        // with): refused before the share is looked at.
+        let mut self_addressed = r2.clone();
+        let SessionMsg::Round(b) = &mut self_addressed.body else { panic!() };
+        b[1..3].copy_from_slice(&0u16.to_le_bytes());
+        let proof = crate::slash::encode_frames(&[&mock_frame(0, &r1), &mock_frame(0, &self_addressed)]);
+        assert!(!verify_bad_dkg_package(&proof, 0, c.epoch, c.threshold as u16, &authenticate));
+    }
+
+    /// Run a bus (wire v1: no frames) DKG where `tamper(from, &mut outs)` may rewrite what a
+    /// member sends. Returns each member's error, if it failed.
+    fn run_bus(c: &CommitteeView, setup: impl Fn(u16, &mut FrostDkgDriver, &mut Vec<Outbound>), tamper: impl Fn(u16, &mut Vec<Outbound>)) -> BTreeMap<u16, DriverError> {
+        let n = c.members.len() as u16;
+        let mut rng = rand::rngs::OsRng;
+        let mut drivers = Vec::new();
+        let mut bus = Bus::new(n);
+        for i in 0..n {
+            let (mut d, mut first) = FrostDkgDriver::begin(c, i, 0, &mut rng).unwrap();
+            setup(i, &mut d, &mut first);
+            bus.route(i, first);
+            drivers.push(d);
+        }
+        let mut failed = BTreeMap::new();
+        for _ in 0..20 {
+            for i in 0..n {
+                while let Some(msg) = bus.inboxes[i as usize].pop_front() {
+                    if failed.contains_key(&i) {
+                        continue;
+                    }
+                    match drivers[i as usize].on_wire(&msg, &mut rng) {
+                        Ok(mut outs) => {
+                            tamper(i, &mut outs);
+                            bus.route(i, outs)
+                        }
+                        Err(e) => {
+                            failed.insert(i, e);
+                        }
+                    }
+                }
+            }
+        }
+        failed
+    }
+
+    /// Member 2 of 4 makes and sends a round-1 package whose proof of knowledge fails: every
+    /// other member names it (with no proof: the bus carries no signed frames).
+    #[test]
+    fn a_bad_proof_of_knowledge_names_its_sender() {
+        ensure_init().unwrap();
+        let (n, cheater) = (4u16, 2u16);
+        let c = committee(n, 3);
+        let bad = bad_proof_round1(&c, cheater);
+        let failed = run_bus(
+            &c,
+            |i, d, first| {
+                if i == cheater {
+                    d.r1_bytes.insert(cheater, bad[1..].to_vec());
+                    let Outbound::Broadcast(m) = &mut first[0] else { panic!() };
+                    m.body = SessionMsg::Round(bad.clone());
+                }
+            },
+            |_, _| {},
+        );
+        for i in (0..n).filter(|&i| i != cheater) {
+            assert_eq!(failed.get(&i), Some(&DriverError::BadKeyPackage { culprit: cheater, proof: None }), "member {i}");
+        }
+    }
+
+    /// Member 2 of 4 sends member 1 a secret share that fails against its commitment: member
+    /// 1 names it; the others finish.
+    #[test]
+    fn a_bad_secret_share_names_its_sender() {
+        ensure_init().unwrap();
+        let (n, cheater, victim) = (4u16, 2u16, 1u16);
+        let c = committee(n, 3);
+        let failed = run_bus(
+            &c,
+            |_, _, _| {},
+            |from, outs| {
+                for o in outs.iter_mut() {
+                    let Outbound::To(to, m) = o else { continue };
+                    let SessionMsg::Round(b) = &mut m.body else { continue };
+                    if from != cheater || *to != victim || b.first() != Some(&DKG_ROUND2) {
+                        continue;
+                    }
+                    let pkg = frost::keys::dkg::round2::Package::deserialize(&b[1..]).unwrap();
+                    let mut share = pkg.signing_share().serialize();
+                    share[0] ^= 1;
+                    let wrong = frost::keys::dkg::round2::Package::new(frost::keys::SigningShare::deserialize(&share).unwrap());
+                    *b = encode_dkg_payload(DKG_ROUND2, &wrong.serialize().unwrap());
+                }
+            },
+        );
+        assert_eq!(failed.get(&victim), Some(&DriverError::BadKeyPackage { culprit: cheater, proof: None }));
+        assert_eq!(failed.len(), 1, "only member {victim} got a bad share: {failed:?}");
+    }
+
+    fn signer_keypair(i: u16) -> ([u8; 64], [u8; 32]) {
+        let (pk, sk) = crate::ffi::ed25519_seed_keypair(&[i as u8 + 1; 32]).expect("keypair");
+        (sk, pk)
+    }
+
+    /// Run the DKG over a [`TamperMesh`] with the in-run accusation exchange on every member
+    /// but `cheater` (short windows). Returns each member's run result and completed reports.
+    fn run_tampered_with_accusations(
+        c: &CommitteeView,
+        cheater: u16,
+        tamper: Tamper,
+    ) -> BTreeMap<u16, (Result<(), DriverError>, Vec<crate::slash::SignedSlashReport>)> {
+        const GENESIS: [u8; 32] = [0x11; 32];
+        let n = c.members.len() as u16;
+        let mesh = TamperMesh { inboxes: std::sync::Arc::new((0..n).map(|_| std::sync::Mutex::new(VecDeque::new())).collect()), tamper };
+        let handles: Vec<_> = (0..n)
+            .map(|i| {
+                let (c, mut ep) = (c.clone(), TamperEp { mesh: mesh.clone(), me: i });
+                std::thread::spawn(move || {
+                    let mut rng = rand::rngs::OsRng;
+                    let sk = signer_keypair(i).0;
+                    let mut collector =
+                        crate::accuse::Collector::new(i, GENESIS, Box::new(move |m| crate::ffi::ed25519_sign_detached(&sk, m).ok()));
+                    let cv = c.clone();
+                    let check = move |r: &crate::slash::SlashReport| check_bad_package_accusation(&cv, r, &authenticate);
+                    let acc = DkgAccusations {
+                        collector: &mut collector,
+                        check: &check,
+                        accuser_window: Duration::from_secs(10),
+                        co_sign_window: Duration::from_secs(4),
+                        resend: Duration::from_millis(200),
+                    };
+                    let timeout = if i == cheater { Duration::from_secs(3) } else { Duration::from_secs(30) };
+                    let (r, reports) =
+                        run_over_transport_with_accusations(&c, i, 0, &mut ep, &mut rng, timeout, (i != cheater).then_some(acc));
+                    (i, (r.map(|_| ()), reports))
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    }
+
+    /// A bad proof of knowledge: every honest member accuses, the others co-sign, and each
+    /// ends with the report against member 2 carrying t+1 valid signatures, none its own.
+    #[test]
+    fn the_members_co_sign_a_bad_package_accusation() {
+        ensure_init().unwrap();
+        let (n, cheater) = (4u16, 2u16);
+        let mut c = committee(n, 3);
+        c.signer_keys = (0..n).map(|i| signer_keypair(i).1).collect();
+        let bad = bad_proof_round1(&c, cheater);
+        let bad_hash = crate::coordinator::sha256(&bad[1..]);
+        let tamper: Tamper = std::sync::Arc::new(move |from, _to, m: &mut WireMsg| {
+            let SessionMsg::Round(b) = &mut m.body else { return };
+            if from != cheater {
+                return;
+            }
+            match b.first() {
+                Some(&DKG_ROUND1) => *b = bad.clone(),
+                Some(&DKG_ECHO) => {
+                    let at = 1 + 32 * usize::from(cheater);
+                    b[at..at + 32].copy_from_slice(&bad_hash);
+                }
+                _ => {}
+            }
+        });
+        let results = run_tampered_with_accusations(&c, cheater, tamper);
+        for i in (0..n).filter(|&i| i != cheater) {
+            let (r, reports) = &results[&i];
+            assert!(matches!(r, Err(DriverError::BadKeyPackage { culprit, .. }) if *culprit == cheater), "member {i}: {r:?}");
+            assert_eq!(reports.len(), 1, "member {i}: {reports:?}");
+            let rep = &reports[0];
+            assert_eq!(rep.report.accused_index, cheater);
+            assert_eq!(rep.report.failing_check, crate::slash::FailingCheck::InvalidDkgPackage);
+            assert_eq!((rep.report.epoch, rep.report.height, rep.report.round_height), (c.epoch, c.height, c.round_height));
+            assert!(rep.verify(&c, &[0x11; 32]), "member {i}: t+1 valid signatures");
+            assert!(rep.accusers.iter().all(|(s, _)| *s != cheater));
+        }
+    }
+
+    /// A bad secret share: only the member that got it can prove it; the members that
+    /// finished stay to co-sign, so its accusation still reaches t+1.
+    #[test]
+    fn members_that_finished_co_sign_a_bad_share_accusation() {
+        ensure_init().unwrap();
+        let (n, cheater, victim) = (4u16, 2u16, 1u16);
+        let mut c = committee(n, 3);
+        c.signer_keys = (0..n).map(|i| signer_keypair(i).1).collect();
+        let tamper: Tamper = std::sync::Arc::new(move |from, to, m: &mut WireMsg| {
+            let SessionMsg::Round(b) = &m.body else { return };
+            if from != cheater || to != victim || b.first() != Some(&DKG_ROUND2_TO) {
+                return;
+            }
+            let pkg = frost::keys::dkg::round2::Package::deserialize(&b[3..]).unwrap();
+            let mut share = pkg.signing_share().serialize();
+            share[0] ^= 1;
+            let wrong = frost::keys::dkg::round2::Package::new(frost::keys::SigningShare::deserialize(&share).unwrap());
+            let mut body = b[..3].to_vec();
+            body.extend_from_slice(&wrong.serialize().unwrap());
+            m.body = SessionMsg::Round(body);
+        });
+        let results = run_tampered_with_accusations(&c, cheater, tamper);
+        let (r, reports) = &results[&victim];
+        assert!(matches!(r, Err(DriverError::BadKeyPackage { culprit, .. }) if *culprit == cheater), "{r:?}");
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert!(reports[0].verify(&c, &[0x11; 32]));
+        for i in [0u16, 3] {
+            assert_eq!(results[&i].0, Ok(()), "member {i} finished");
+        }
+    }
+
+    /// A member never co-signs an accusation its own check refuses: wrong check, wrong
+    /// height, or evidence that proves nothing.
+    #[test]
+    fn a_bad_package_accusation_is_checked_before_it_is_co_signed() {
+        ensure_init().unwrap();
+        let c = committee(4, 3);
+        let bad = bad_proof_round1(&c, 2);
+        let mut m = FrostDkgDriver::begin(&c, 2, 0, &mut rand::rngs::OsRng).unwrap().1.remove(0);
+        let Outbound::Broadcast(r1) = &mut m else { panic!() };
+        r1.body = SessionMsg::Round(bad);
+        let proof = crate::slash::encode_frames(&[&mock_frame(2, r1)]);
+        let err = DriverError::BadKeyPackage { culprit: 2, proof: Some(proof) };
+        let report = bad_package_report(&c, &err).unwrap();
+        assert!(check_bad_package_accusation(&c, &report, &authenticate));
+        let other_check = crate::slash::SlashReport { failing_check: crate::slash::FailingCheck::InvalidSignatureShare, ..report.clone() };
+        assert!(!check_bad_package_accusation(&c, &other_check, &authenticate));
+        let other_height = crate::slash::SlashReport { height: c.height + 1, ..report.clone() };
+        assert!(!check_bad_package_accusation(&c, &other_height, &authenticate));
+        let other_round = crate::slash::SlashReport { round_height: 130, ..report.clone() };
+        assert!(!check_bad_package_accusation(&c, &other_round, &authenticate));
+        let other_member = crate::slash::SlashReport { accused_index: 3, ..report.clone() };
+        assert!(!check_bad_package_accusation(&c, &other_member, &authenticate));
+        assert!(bad_package_report(&c, &DriverError::BadKeyPackage { culprit: 2, proof: None }).is_none(), "no proof, no report");
     }
 }

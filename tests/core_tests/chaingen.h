@@ -505,6 +505,12 @@ std::vector<cryptonote::tx_destination_entry> build_dsts(std::initializer_list<d
 uint64_t sum_amount(const std::vector<cryptonote::tx_destination_entry>& destinations);
 uint64_t sum_amount(const std::vector<cryptonote::tx_source_entry>& sources);
 
+// The spendable outputs of `from` covering `amount`, and one destination: for a tx to several
+// addresses at once (the bridge tests fund all their operators in one tx).
+bool fill_tx_sources(std::vector<cryptonote::tx_source_entry>& sources, const std::vector<test_event_entry>& events,
+                     const cryptonote::block& blk_head, const cryptonote::account_base& from, uint64_t amount, size_t nmix);
+bool fill_tx_destination(cryptonote::tx_destination_entry &de, const cryptonote::account_public_address &to, uint64_t amount);
+
 bool construct_tx_to_key(const std::vector<test_event_entry>& events, cryptonote::transaction& tx,
                          const cryptonote::block& blk_head, const cryptonote::account_base& from, const var_addr_t& to, uint64_t amount,
                          uint64_t fee, size_t nmix, rct::RangeProofType range_proof_type=rct::RangeProofType::Borromean, int bp_version = 0);
@@ -956,7 +962,27 @@ inline bool do_replay_events_get_core(std::vector<test_event_entry>& events, cry
 
   // FIXME: make sure that vm has arg_testnet_on set to true or false if
   // this test needs for it to be so.
-  cryptonote::test_options const *testing_options = (use_derived_hardforks) ? &derived_test_options : &gto.test_options;
+  cryptonote::test_options const *chosen_options = (use_derived_hardforks) ? &derived_test_options : &gto.test_options;
+
+  // The core first stores its built-in genesis block, which is version 1, and only then the
+  // test's own (`set_genesis_block` below). A fork at height 0 in its table makes it refuse the
+  // built-in one, so the core gets the table without height 0: no version is required there.
+  // A table left empty would require no version anywhere, so its first fork moves to height 1.
+  cryptonote::test_options core_options = *chosen_options;
+  {
+    auto& forks = core_options.hard_forks;
+    std::vector<cryptonote::hard_fork> kept;
+    for (const auto& f : forks)
+      if (f.height > 0)
+        kept.push_back(f);
+    if (kept.empty() && !forks.empty())
+    {
+      kept.push_back(forks.front());
+      kept.back().height = 1;
+    }
+    forks = std::move(kept);
+  }
+  cryptonote::test_options const *testing_options = &core_options;
   if (!c.init(vm, testing_options))
   {
     MERROR("Failed to init core");

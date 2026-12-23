@@ -47,6 +47,21 @@ pub fn ed25519_keypair() -> Result<([u8; 32], [u8; 64]), &'static str> {
     Ok((pk, sk))
 }
 
+/// The libsodium ed25519 keypair of a 32-byte seed (`crypto_sign_seed_keypair`): `(pk32,
+/// sk64)`. Deterministic, so the wire and slashing test vectors shared with the C++ suite
+/// are reproducible from their seed.
+pub fn ed25519_seed_keypair(seed: &[u8; 32]) -> Result<([u8; 32], [u8; 64]), &'static str> {
+    ensure_init()?;
+    let mut pk = [0u8; 32];
+    let mut sk = [0u8; 64];
+    // SAFETY: 32-byte seed in, 32- and 64-byte buffers out, the sizes libsodium uses.
+    let rc = unsafe { sodium::crypto_sign_seed_keypair(pk.as_mut_ptr(), sk.as_mut_ptr(), seed.as_ptr()) };
+    if rc != 0 {
+        return Err("crypto_sign_seed_keypair failed");
+    }
+    Ok((pk, sk))
+}
+
 /// Derive the x25519 (curve25519) **public** key from an ed25519 public key —
 /// the exact derivation beldexd uses for a masternode's mesh channel key
 /// (`crypto_sign_ed25519_pk_to_curve25519`). Lets the signer reproduce its own and

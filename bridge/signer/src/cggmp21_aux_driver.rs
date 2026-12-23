@@ -32,6 +32,7 @@ use cggmp21::supported_curves::Secp256k1;
 use cggmp21::{ExecutionId, IncompleteKeyShare, KeyShare};
 use round_based::state_machine::{wrap_protocol, ProceedResult, StateMachine};
 use round_based::{Incoming, MessageDestination, MessageType, Outgoing};
+use crate::pevm_blame::{MessageLog, ProtocolFailure};
 use std::collections::BTreeSet;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -133,11 +134,12 @@ fn run_aux_unbudgeted<T: SessionTransport>(
     let hello = wire(epoch, tag, self_index, AUX_HELLO, &[]);
     let mut hello_failures = crate::wire::BarrierSendFailures::default();
     let mut seen: BTreeSet<u16> = BTreeSet::new();
-    let mut early: Vec<(u16, u8, Vec<u8>)> = Vec::new();
+    // Early frames keep their signatures: one may be what a blame points to (R5a).
+    let mut early: Vec<(u16, u8, Vec<u8>, Option<crate::wire_auth::SignedFrame>)> = Vec::new();
     let barrier_deadline = Instant::now() + timeout.min(Duration::from_secs(60));
     loop {
         crate::wire::note_barrier_send(&mut hello_failures, transport.broadcast(&hello));
-        while let Ok(Some(w)) = transport.poll() {
+        while let Ok(Some((w, frame))) = transport.poll_signed() {
             if w.leg != Leg::Pevm || w.epoch != epoch || w.payload_hash != tag {
                 continue;
             }
@@ -146,7 +148,7 @@ fn run_aux_unbudgeted<T: SessionTransport>(
             if *kind == AUX_HELLO {
                 seen.insert(w.from);
             } else {
-                early.push((w.from, *kind, rest.to_vec()));
+                early.push((w.from, *kind, rest.to_vec(), frame.clone()));
             }
         }
         if seen.len() as u16 >= n - 1 {
@@ -163,12 +165,12 @@ fn run_aux_unbudgeted<T: SessionTransport>(
     }
     for _ in 0..6 {
         crate::wire::note_barrier_send(&mut hello_failures, transport.broadcast(&hello));
-        while let Ok(Some(w)) = transport.poll() {
+        while let Ok(Some((w, frame))) = transport.poll_signed() {
             if w.leg == Leg::Pevm && w.epoch == epoch && w.payload_hash == tag {
                 if let SessionMsg::Round(payload) = &w.body {
                     if let Some((kind, rest)) = payload.split_first() {
                         if *kind != AUX_HELLO {
-                            early.push((w.from, *kind, rest.to_vec()));
+                            early.push((w.from, *kind, rest.to_vec(), frame.clone()));
                         }
                     }
                 }
@@ -186,7 +188,7 @@ fn run_aux_unbudgeted<T: SessionTransport>(
     // caller reserves it in the execution ledger before this runs.
     let eid_bytes = aux_execution_id(committee, key_generation);
 
-    let proto = std::thread::spawn(move || -> Result<Vec<u8>, String> {
+    let proto = std::thread::spawn(move || -> Result<Vec<u8>, ProtocolFailure> {
         let mut rng = rand::rngs::OsRng;
         let eid = ExecutionId::new(&eid_bytes);
         let primes = PregeneratedPrimes::<SecurityLevel128>::generate(&mut rng);
@@ -202,24 +204,40 @@ fn run_aux_unbudgeted<T: SessionTransport>(
             match state.proceed() {
                 ProceedResult::SendMsg(msg) => {
                     if out_tx.send(msg).is_err() {
-                        return Err("outgoing channel closed".into());
+                        return Err(ProtocolFailure::Other("outgoing channel closed".into()));
                     }
                 }
                 ProceedResult::NeedsOneMoreMessage => match in_rx.recv() {
                     Ok(m) => {
                         if state.received_msg(m).is_err() {
-                            return Err("state machine rejected a received message".into());
+                            return Err(ProtocolFailure::Other("state machine rejected a received message".into()));
                         }
                     }
-                    Err(_) => return Err("incoming channel closed (pump gone / timeout)".into()),
+                    Err(_) => return Err(ProtocolFailure::Other("incoming channel closed (pump gone / timeout)".into())),
                 },
                 ProceedResult::Yielded => {}
                 ProceedResult::Output(out) => {
-                    let aux = out.map_err(|e| format!("aux-info failed: {e}"))?;
-                    let blob = serde_json::to_vec(&aux).map_err(|e| format!("serialize aux: {e}"))?;
+                    let aux = out.map_err(|e| match e.blame() {
+                        Some((check, blamed)) => {
+                            use cggmp21::key_refresh::BlameCheck as C;
+                            ProtocolFailure::Blame {
+                                // Only checks of broadcast messages are accusable: the mod and
+                                // fac proofs come in messages sent to one member.
+                                check: match check {
+                                    C::InvalidDecommitment => Some(crate::pevm_blame::AUX_DECOMMITMENT),
+                                    C::InvalidRingPedersenParameters => Some(crate::pevm_blame::AUX_PARAMETERS),
+                                    _ => None,
+                                },
+                                what: format!("aux-info: {check:?}"),
+                                blamed: blamed.iter().map(crate::cggmp21_driver::blamed_of).collect(),
+                            }
+                        }
+                        None => ProtocolFailure::Other(format!("aux-info failed: {e}")),
+                    })?;
+                    let blob = serde_json::to_vec(&aux).map_err(|e| ProtocolFailure::Other(format!("serialize aux: {e}")))?;
                     return Ok(blob);
                 }
-                ProceedResult::Error(err) => return Err(format!("state machine error: {err}")),
+                ProceedResult::Error(err) => return Err(ProtocolFailure::Other(format!("state machine error: {err}"))),
             }
         }
     });
@@ -229,9 +247,11 @@ fn run_aux_unbudgeted<T: SessionTransport>(
     let mut next_id: u64 = 0;
 
     // Replay any aux frames buffered during the barrier.
-    for (from, kind, bytes) in early.drain(..) {
+    let mut log = MessageLog::default();
+    for (from, kind, bytes, frame) in early.drain(..) {
         if let Ok(msg) = serde_json::from_slice::<AuxMsg>(&bytes) {
             let msg_type = if kind == AUX_BCAST { MessageType::Broadcast } else { MessageType::P2P };
+            log.record(next_id, from, kind == AUX_BCAST, frame);
             let _ = in_tx.send(Incoming { id: next_id, sender: from, msg_type, msg });
             next_id += 1;
         }
@@ -253,7 +273,7 @@ fn run_aux_unbudgeted<T: SessionTransport>(
             }
         }
         loop {
-            let w = match transport.poll() {
+            let (w, frame) = match transport.poll_signed() {
                 Ok(Some(w)) => w,
                 Ok(None) => break,
                 Err(_) => break,
@@ -272,6 +292,7 @@ fn run_aux_unbudgeted<T: SessionTransport>(
             } else {
                 MessageType::P2P
             };
+            log.record(next_id, w.from, *kind == AUX_BCAST, frame);
             let _ = in_tx.send(Incoming { id: next_id, sender: w.from, msg_type, msg });
             next_id += 1;
         }
@@ -299,7 +320,7 @@ fn run_aux_unbudgeted<T: SessionTransport>(
 
     match proto.join() {
         Ok(Ok(blob)) => Ok(blob),
-        Ok(Err(e)) => Err(DriverError::Protocol(e)),
+        Ok(Err(e)) => Err(crate::cggmp21_driver::failure_error(e, &tag, &log)),
         Err(_) => Err(DriverError::Protocol("protocol thread panicked".into())),
     }
 }
@@ -320,7 +341,7 @@ pub mod live {
         use_curve: bool,
         timeout: Duration,
     ) -> Result<Vec<u8>, DriverError> {
-        let mut transport = assemble_mesh(committee, self_index, identity, peers, use_curve)?;
+        let mut transport = assemble_mesh(committee, self_index, identity, peers, use_curve, crate::dkg_driver::live::key_generation_wire()?)?;
         run_cggmp21_aux_over_transport(committee, self_index, key_generation, &mut transport, timeout)
     }
 }
@@ -490,5 +511,22 @@ mod tests {
             expected_addr.iter().map(|b| format!("{b:02x}")).collect::<String>(),
             27 + recovered.unwrap()
         );
+    }
+
+    /// Member 2 of 4 broadcasts an aux-info round-2 decommitment that does not open its
+    /// round-1 commitment: every other member blames it and co-signs the accusation.
+    #[test]
+    #[ignore = "runs real cggmp21 aux-info generation across threads"]
+    fn a_bad_aux_decommitment_is_accused_by_every_member_that_saw_it() {
+        use crate::cggmp21_driver::tests::{assert_accused_by_everyone, run_with_cheater};
+        crate::ffi::ensure_init().unwrap();
+        let (n, t, cheater) = (4u16, 3u16, 2u16);
+        let mut c = committee(n, t);
+        c.signer_keys = (0..n).map(|i| crate::pevm_blame::test_mesh::signer_keypair(i).1).collect();
+        let tamper = crate::pevm_blame::test_mesh::flip_hex_field(cheater, "Round2", "decommit");
+        let results = run_with_cheater(&c, cheater, tamper, move |c, i, ep| {
+            run_cggmp21_aux_over_transport(c, i, 0, ep, Duration::from_secs(600)).map(|_| ())
+        });
+        assert_accused_by_everyone(&c, cheater, crate::pevm_blame::AUX_DECOMMITMENT, &results);
     }
 }

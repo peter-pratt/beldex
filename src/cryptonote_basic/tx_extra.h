@@ -855,8 +855,17 @@ namespace cryptonote
     crypto::hash transcript_root{};                // S4 agreed session transcript root
     std::vector<bridge_slash_signature> accusers;  // >= t+1 distinct committee signers
     // version >= 2: the key is a standby round's, so the committee (accused_index, accusers) is
-    // that round's, found from the key's attestation record.
+    // that round's, found from the key's attestation record. Version 2 requires one; in
+    // version 3, 0 means the epoch's committee.
     uint64_t     round_height = 0;
+    // version >= 3: the report carries its evidence, and transcript_root = SHA-256(evidence).
+    // evidence_kind: 1 two conflicting frames of the accused (no accusers), 2 a bundle the
+    // accusers checked themselves (t+1 accusers), 3 a mint approval the chain contradicts
+    // (no accusers). See verify_bridge_slash_evidence (gateway_utils).
+    uint8_t      evidence_kind = 0;
+    std::string  evidence;                         // <= MAX_BRIDGE_SLASH_EVIDENCE
+
+    static constexpr uint8_t EVIDENCE_VERSION = 3;
 
     BEGIN_SERIALIZE()
       FIELD(version)
@@ -869,6 +878,11 @@ namespace cryptonote
       FIELD(accusers)
       if (version >= 2)
         VARINT_FIELD(round_height)
+      if (version >= EVIDENCE_VERSION)
+      {
+        FIELD(evidence_kind)
+        FIELD(evidence)
+      }
     END_SERIALIZE()
   };
 

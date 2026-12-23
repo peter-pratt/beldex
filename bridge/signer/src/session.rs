@@ -104,6 +104,9 @@ pub enum TranscriptEntry {
     Signature { bytes: Vec<u8> },
     /// A stage timed out; the session retried with a new leader.
     Retry { attempt: u32, excluded: usize },
+    /// The session moved on to a later attempt with no one blamed: a member was proven
+    /// faulty mid-attempt, or the other members are already at that attempt.
+    Advance { attempt: u32 },
 }
 
 /// Why a member rejected a proposal (feeds the accountability report, Phase F).
@@ -296,6 +299,79 @@ impl Session {
     #[cfg(test)]
     pub fn exclude_for_test(&mut self, m: usize) {
         self.excluded.insert(m);
+    }
+
+    /// The members excluded so far.
+    pub fn excluded(&self) -> &BTreeSet<usize> {
+        &self.excluded
+    }
+
+    /// The deterministic leader of `attempt` under the current exclusions.
+    pub fn leader_for(&self, attempt: u32) -> Option<usize> {
+        let id = SessionId { attempt, ..self.id.clone() };
+        Self::pick_leader(self.members.len(), &id, &self.excluded)
+    }
+
+    /// Exclude a member proven faulty (or slashed) before it took part: its ACKs, NACKs and
+    /// round messages no longer count, and it is never in the signer set. Aborts if fewer than
+    /// `t+1` members remain; if it leads, the session retries under a new leader.
+    pub fn exclude(&mut self, m: usize) {
+        if self.stage.is_terminal() || m >= self.members.len() || !self.excluded.insert(m) {
+            return;
+        }
+        self.acks.remove(&m);
+        self.nacks.remove(&m);
+        self.round_msgs.remove(&m);
+        if self.eligible_count() < self.threshold {
+            self.stage = Stage::Aborted;
+            return;
+        }
+        if self.leader == m {
+            self.excluded.remove(&m); // retry() records the failed leader itself
+            self.retry();
+        } else if self.stage == Stage::Sign && self.acks.len() < self.threshold {
+            self.stage = Stage::Consensus;
+        }
+    }
+
+    /// Exclude a member proven faulty **while** a session runs. Once the signature exists
+    /// (Distribute, Finalize) only the exclusion is recorded. Otherwise the member is
+    /// excluded and, unless it led (then [`Self::exclude`] retries), the session starts a new
+    /// attempt without blaming the leader: the attempt the faulty member took part in must not
+    /// go on with it, and every member reaches the same new attempt (catch-up follows the
+    /// leader of a later attempt).
+    pub fn exclude_running(&mut self, m: usize) {
+        if self.stage.is_terminal() || m >= self.members.len() || self.excluded.contains(&m) {
+            return;
+        }
+        if matches!(self.stage, Stage::Distribute | Stage::Finalize) {
+            self.excluded.insert(m);
+            return;
+        }
+        let led = self.leader == m;
+        self.exclude(m);
+        if !led && !self.stage.is_terminal() {
+            let next = self.id.attempt.wrapping_add(1);
+            self.advance_to(next);
+        }
+    }
+
+    /// Move to a later attempt under its deterministic leader, keeping exclusions. Never
+    /// backwards, never after the session ended. Returns whether it moved.
+    pub fn advance_to(&mut self, attempt: u32) -> bool {
+        if self.stage.is_terminal() || attempt <= self.id.attempt {
+            return false;
+        }
+        let id = SessionId { attempt, ..self.id.clone() };
+        let Some(leader) = Self::pick_leader(self.members.len(), &id, &self.excluded) else {
+            self.stage = Stage::Aborted;
+            return false;
+        };
+        self.id.attempt = attempt;
+        self.leader = leader;
+        self.transcript.push(TranscriptEntry::Advance { attempt });
+        self.restart_attempt();
+        true
     }
 
     /// The **canonical** signing participant set: the lowest `threshold` ACKers in committee
@@ -804,5 +880,74 @@ mod tests {
     fn unknown_member_is_rejected() {
         let mut s = start_session(6, 4);
         assert_eq!(s.on_ack(6), Err(SessionError::UnknownMember));
+    }
+
+    #[test]
+    fn advance_to_only_moves_forward() {
+        let mut s = start_session(6, 4);
+        assert!(s.advance_to(3));
+        assert_eq!(s.attempt(), 3);
+        assert_eq!(Some(s.leader()), s.leader_for(3));
+        assert_eq!(s.stage(), Stage::Consensus);
+        assert!(!s.advance_to(3), "not to the same attempt");
+        assert!(!s.advance_to(2), "never backwards");
+        assert!(s.transcript().iter().any(|e| matches!(e, TranscriptEntry::Advance { attempt: 3 })));
+        assert!(!s.transcript().iter().any(|e| matches!(e, TranscriptEntry::Retry { .. })), "nobody blamed");
+        // Never after the session ended.
+        let mut done = start_session(6, 4);
+        for m in 0..4 {
+            done.exclude(m);
+        }
+        assert_eq!(done.stage(), Stage::Aborted);
+        assert!(!done.advance_to(9));
+    }
+
+    #[test]
+    fn excluding_a_known_faulty_member_at_start_keeps_attempt_zero() {
+        let mut s = start_session(6, 4);
+        let m = (0..6).find(|&m| m != s.leader()).unwrap();
+        s.exclude(m);
+        assert_eq!(s.attempt(), 0);
+        s.on_ack(m).unwrap();
+        assert_eq!(s.ack_count(), 0, "an excluded member's ACK does not count");
+        // Excluding the leader moves to a new one.
+        let leader = s.leader();
+        s.exclude(leader);
+        assert_ne!(s.leader(), leader);
+        assert!(s.excluded().contains(&leader));
+    }
+
+    #[test]
+    fn excluding_a_member_mid_attempt_starts_a_new_attempt_without_blaming_the_leader() {
+        let mut s = start_session(6, 4);
+        let leader = s.leader();
+        let others: Vec<usize> = (0..6).filter(|&m| m != leader).collect();
+        for &m in others.iter().take(3) {
+            s.on_ack(m).unwrap();
+        }
+        s.on_ack(leader).unwrap();
+        assert_eq!(s.stage(), Stage::Sign);
+        let faulty = others[0];
+        s.exclude_running(faulty);
+        assert_eq!(s.attempt(), 1, "a new attempt");
+        assert_eq!(s.stage(), Stage::Consensus);
+        assert_eq!(s.ack_count(), 0);
+        assert!(s.excluded().contains(&faulty));
+        assert!(!s.excluded().contains(&leader), "the leader is not blamed");
+        assert!(!s.transcript().iter().any(|e| matches!(e, TranscriptEntry::Retry { .. })));
+        assert_eq!(Some(s.leader()), s.leader_for(1));
+    }
+
+    #[test]
+    fn excluding_a_member_after_signing_keeps_the_signature() {
+        let mut s = start_session(6, 4);
+        for m in 0..4 {
+            s.on_ack(m).unwrap();
+        }
+        s.signature_ready(vec![1]).unwrap();
+        s.exclude_running(1);
+        assert_eq!(s.stage(), Stage::Distribute);
+        assert_eq!(s.attempt(), 0);
+        assert!(s.excluded().contains(&1));
     }
 }

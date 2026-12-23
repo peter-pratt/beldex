@@ -12,7 +12,9 @@
 
 #include <array>
 #include <functional>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "blockchain_db/blockchain_db.h"
@@ -159,16 +161,131 @@ bool verify_gateway_governance_evidence(const std::vector<gateway_governance_sig
 // Note: ed25519 signs the message directly, so this returns the bytes, not a hash.
 std::string bridge_slash_message(network_type nettype, const tx_extra_bridge_slash& slash);
 
-// Verify a bridge slash report: an **attributed** fault co-signed by ≥ `threshold`
-// distinct, strictly-ascending committee members, each ed25519 signature valid over
-// `bridge_slash_message` under that member's `signer_ed25519` (parallel to the epoch
-// committee). `signer_keys` is the committee's per-member signer_ed25519, ordered by
-// committee index. Returns false (with `reason`) on a coarse/unattributed fault, an
-// out-of-range index, non-ascending indices, too few/many signatures, or any bad
-// signature. This is the consensus intake check `beldexd` runs before forfeiting.
+// ---- Bridge mesh wire v2: the signed messages slashing evidence is made of ----------
+// (bridge/docs/V2/spec/slash_ref/WIRE_V2_SPEC.md; the signer's wire.rs and wire_auth.rs.)
+// A mesh message's canonical bytes, all integers little-endian:
+//   leg(1: 0 Pevm, 1 Pgw) ‖ epoch(8) ‖ payload_hash(32) ‖ attempt(4) ‖ from(2) ‖ type(1) ‖ body
+// A v2 signature is ed25519 over "BRIDGE_WIRE_V2" ‖ genesis(32) ‖ key_id(8) ‖ canonical,
+// under the sender's bridge-seat signer_ed25519. Only v2 messages are ever evidence.
+// The genesis hash every bridge signature on `nettype` is bound to.
+const crypto::hash& bridge_chain_genesis(network_type nettype);
+constexpr uint8_t BRIDGE_LEG_PEVM = 0;
+constexpr uint8_t BRIDGE_LEG_PGW  = 1;
+namespace bridge_wire_type
+{
+  // 0-7 as the signer's wire.rs (7 = Ready, this tree's), then wire v2's 8-12.
+  enum : uint8_t { propose = 0, ack = 1, nack = 2, round = 3, signature = 4, distribute_ack = 5,
+                   rotation_ack_sig = 6, ready = 7, ack_for = 8, slash_accuse_sig = 9, probe = 10,
+                   probe_answer = 11, forward = 12 };
+}
+// One parsed mesh message. `body` is the type's body: for a length-prefixed body (Propose,
+// Round, Signature, RotationAckSig, SlashAccuseSig) its bytes without the length; for a
+// fixed one (Nack 1, AckFor 32, Probe 16, ProbeAnswer 17 bytes) those bytes; else empty.
+struct bridge_wire_msg
+{
+  uint8_t      leg = 0;
+  uint64_t     epoch = 0;
+  crypto::hash payload_hash{};
+  uint32_t     attempt = 0;
+  uint16_t     from = 0;
+  uint8_t      type = 0;
+  std::string  body;
+};
+// Parse a message's canonical bytes: its one encoding only. Refuses an unknown leg or type
+// (a Forward frame is never evidence, so it is unknown here), a Nack reason other than 0-2, a
+// ProbeAnswer flag other than 0-1, a short body, and any byte after the body.
+bool parse_bridge_wire_msg(std::string_view canonical, bridge_wire_msg& out);
+
+using bridge_key_id = std::array<uint8_t, 8>;
+// The key id of a key-generation run, which has no key yet.
+inline constexpr bridge_key_id BRIDGE_NO_KEY_ID{};
+// SHA-256("BRIDGE_KEY_ID_V1" ‖ leg ‖ key)[0..8]: `key` is the 32-byte gateway group key
+// (Pgw) or the 20-byte wBDX signer address (Pevm).
+bridge_key_id bridge_wire_key_id(uint8_t leg, std::string_view key);
+// Whether `sig` is a v2 signature of `canonical` on network `genesis` for `key_id`.
+bool verify_bridge_wire_v2(const crypto::hash& genesis, const bridge_key_id& key_id, std::string_view canonical,
+                           const crypto::ed25519_signature& sig, const crypto::ed25519_public_key& signer);
+
+// The messages a member may send only once per slot, and the check a second, different one
+// proves (the signer's detect::once_only must be the same list):
+//   Propose → 4; AckFor → 5; Pgw Round sub-kind 1 (FROST commitment, key-generation
+//   round 1) → 1; Pgw Round sub-kind 3 (key-generation echo) → 7; Pevm Round sub-kind 9
+//   with a body (a signing HELLO's contribution) → 6. Everything else may differ: nullopt.
+std::optional<uint8_t> bridge_once_only_check(const bridge_wire_msg& m);
+
+// A frame as evidence carries it: the canonical bytes and the v2 signature.
+struct bridge_signed_frame
+{
+  std::string               canonical;
+  crypto::ed25519_signature sig{};
+};
+// Evidence kinds 1 and 3: for each frame `u32 LE len ‖ canonical(len) ‖ sig(64)`.
+bool parse_bridge_frame_list(std::string_view evidence, std::vector<bridge_signed_frame>& out);
+std::string encode_bridge_frame_list(const std::vector<bridge_signed_frame>& frames);
+
+// What a slash report's evidence is (tx_extra_bridge_slash version 3).
+namespace bridge_slash_evidence_kind
+{
+  enum : uint8_t { frames = 1, bundle = 2, mint_approval = 3 };
+}
+// The largest evidence a report may carry (the signer's MAX_EVIDENCE_BYTES).
+inline constexpr size_t MAX_BRIDGE_SLASH_EVIDENCE = 16 * 1024;
+
+// The keys a committee generated and attested (bridge_key_attestation_record): a v2 message
+// of a signing run of that committee is bound to the key id of one of them.
+struct bridge_committee_key
+{
+  crypto::eddsa_public_key pgw_vk{};
+  crypto::eth_address      pevm_address{};
+};
+
+// A deposit as the chain holds it, for judging a mint approval (R10a).
+struct bridge_deposit
+{
+  bool     found = false;             // the transaction exists
+  uint64_t height = 0;                // its block
+  bool     to_bridge_gateway = false; // the output is a native-asset gateway output to THE bridge gateway
+  uint64_t amount = 0;                // that output's amount
+};
+// The chain view a mint approval is judged against: the deposits, and the height before the
+// block being judged (so every node judges against the same chain).
+struct bridge_mint_view
+{
+  std::function<bridge_deposit(const crypto::hash& txid, uint32_t output_index)> resolve;
+  uint64_t chain_height = 0;
+};
+// The wBDX mint domain tag, word 0 of every mint preimage: keccak256 of this string. MUST be
+// the tag the signer (watch.rs MINT_TAG), the relayer (digest.rs) and the wBDX contract use, or
+// a contradicted mint is never recognised.
+inline constexpr std::string_view BRIDGE_MINT_TAG_STRING = "BELDEX_BRIDGE_MINT_V1";
+crypto::hash bridge_mint_tag();
+
+// Verify a bridge slash report.
+//
+// Versions 0 and 2 carry no evidence: an **attributed** fault co-signed by ≥ `threshold`
+// distinct, strictly-ascending committee members (not the accused), each ed25519 signature
+// valid over `bridge_slash_message` under that member's `signer_ed25519`. Only the checks a
+// member must judge for itself (0 bad FROST share, 2 bad key-generation package, 8 bad Pevm
+// key-generation proof) are taken on a vote.
+//
+// Version 3 carries its evidence; `transcript_root` must be SHA-256(evidence):
+//   kind 1, two conflicting frames: two different signed messages of one once-only slot from
+//     the accused, both v2 for one key id of its committee (`keys`), or NO_KEY_ID for the
+//     key-generation checks 1 and 7. No accusers: the accused's own signatures prove it.
+//   kind 2, a bundle the accusers checked: as versions 0/2 (checks 0, 2, 8 only).
+//   kind 3, a mint approval (R10a, check 9, Pevm): the leader's Propose of a mint preimage
+//     and the accused's AckFor of it, both v2 for the committee's Pevm key id, citing a
+//     deposit that exists, is BRIDGE_SLASH_DEPOSIT_DEPTH deep (`mint`), and contradicts it.
+//     No accusers: the chain is the judge. Never on DEVNET (no checkpoint finality there).
+//
+// `signer_keys` is the committee's per-member signer_ed25519, by committee index (all-zero
+// for a member that cannot be keyed, which can then never count). Unattributed faults
+// (check 3) are never slashable.
 bool verify_bridge_slash_evidence(const tx_extra_bridge_slash& slash,
                                   const std::vector<crypto::ed25519_public_key>& signer_keys,
-                                  size_t threshold, network_type nettype, std::string& reason);
+                                  size_t threshold, network_type nettype, std::string& reason,
+                                  const std::vector<bridge_committee_key>* keys = nullptr,
+                                  const bridge_mint_view* mint = nullptr);
 
 // The canonical, genesis-bound bytes an observing committee signs to attest a wBDX
 // signer rotation (HF23, plan §12 H.6.3). MUST match the off-chain signer's

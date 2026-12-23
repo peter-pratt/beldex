@@ -27,6 +27,8 @@
 #include "beldex_economy.h"
 
 #include <sodium/crypto_sign.h> // crypto_sign_verify_detached (bridge slash ed25519 evidence)
+#include <sodium/crypto_hash_sha256.h> // bridge wire key ids and slash evidence roots
+#include "crypto/keccak.h" // the wBDX mint tag
 
 namespace cryptonote
 {
@@ -621,10 +623,222 @@ bool verify_gateway_governance_evidence(const std::vector<gateway_governance_sig
   return true;
 }
 
+const crypto::hash& bridge_chain_genesis(network_type nettype)
+{
+  return gateway_chain_binding(nettype);
+}
+
+namespace
+{
+  crypto::hash sha256_of(std::string_view data)
+  {
+    crypto::hash h;
+    crypto_hash_sha256(reinterpret_cast<unsigned char*>(h.data), reinterpret_cast<const unsigned char*>(data.data()),
+                       data.size());
+    return h;
+  }
+
+  uint32_t read_u32_le(std::string_view b, size_t at)
+  {
+    uint32_t v = 0;
+    for (int i = 3; i >= 0; --i)
+      v = (v << 8) | static_cast<uint8_t>(b[at + i]);
+    return v;
+  }
+
+  uint64_t read_u64_le(std::string_view b, size_t at)
+  {
+    uint64_t v = 0;
+    for (int i = 7; i >= 0; --i)
+      v = (v << 8) | static_cast<uint8_t>(b[at + i]);
+    return v;
+  }
+
+  constexpr size_t BRIDGE_WIRE_HEADER = 48;
+  constexpr std::string_view BRIDGE_WIRE_V2_DOMAIN = "BRIDGE_WIRE_V2";
+  constexpr std::string_view BRIDGE_KEY_ID_DOMAIN = "BRIDGE_KEY_ID_V1";
+  constexpr std::string_view BRIDGE_SLASH_EVIDENCE_DOMAIN = "bridge_slash_evidence_v1";
+  // Round payload sub-kinds the once-only list names (the signer's dkg.rs,
+  // frost_sign_driver.rs and cggmp21_sign_driver.rs).
+  constexpr uint8_t PGW_ROUND1_OR_COMMIT = 1;
+  constexpr uint8_t PGW_DKG_ECHO = 3;
+  constexpr uint8_t PEVM_HELLO = 9;
+}
+
+bool parse_bridge_wire_msg(std::string_view b, bridge_wire_msg& out)
+{
+  if (b.size() < BRIDGE_WIRE_HEADER)
+    return false;
+  out = {};
+  out.leg = static_cast<uint8_t>(b[0]);
+  if (out.leg != BRIDGE_LEG_PEVM && out.leg != BRIDGE_LEG_PGW)
+    return false;
+  out.epoch = read_u64_le(b, 1);
+  std::memcpy(out.payload_hash.data, b.data() + 9, 32);
+  out.attempt = read_u32_le(b, 41);
+  out.from = static_cast<uint16_t>(static_cast<uint8_t>(b[45]) | (static_cast<uint8_t>(b[46]) << 8));
+  out.type = static_cast<uint8_t>(b[47]);
+  const std::string_view rest = b.substr(BRIDGE_WIRE_HEADER);
+
+  // The body's exact length: the message must end where its body does.
+  size_t body_len = 0;
+  size_t skip = 0; // a length prefix, not part of `body`
+  switch (out.type)
+  {
+    case bridge_wire_type::propose:
+    case bridge_wire_type::round:
+    case bridge_wire_type::signature:
+    case bridge_wire_type::rotation_ack_sig:
+    case bridge_wire_type::slash_accuse_sig:
+      if (rest.size() < 4)
+        return false;
+      skip = 4;
+      body_len = read_u32_le(rest, 0);
+      break;
+    case bridge_wire_type::ack:
+    case bridge_wire_type::distribute_ack:
+    case bridge_wire_type::ready:
+      body_len = 0;
+      break;
+    case bridge_wire_type::nack:
+      body_len = 1;
+      break;
+    case bridge_wire_type::ack_for:
+      body_len = 32;
+      break;
+    case bridge_wire_type::probe:
+      body_len = 16;
+      break;
+    case bridge_wire_type::probe_answer:
+      body_len = 17;
+      break;
+    default:
+      return false; // unknown, or a Forward (never evidence itself)
+  }
+  if (rest.size() != skip + body_len)
+    return false;
+  out.body.assign(rest.substr(skip));
+  if (out.type == bridge_wire_type::nack && static_cast<uint8_t>(out.body[0]) > 2)
+    return false;
+  if (out.type == bridge_wire_type::probe_answer && static_cast<uint8_t>(out.body[16]) > 1)
+    return false;
+  return true;
+}
+
+bridge_key_id bridge_wire_key_id(uint8_t leg, std::string_view key)
+{
+  std::string buf;
+  buf.reserve(BRIDGE_KEY_ID_DOMAIN.size() + 1 + key.size());
+  buf.append(BRIDGE_KEY_ID_DOMAIN);
+  buf.push_back(static_cast<char>(leg));
+  buf.append(key);
+  const crypto::hash h = sha256_of(buf);
+  bridge_key_id id;
+  std::memcpy(id.data(), h.data, id.size());
+  return id;
+}
+
+bool verify_bridge_wire_v2(const crypto::hash& genesis, const bridge_key_id& key_id, std::string_view canonical,
+                           const crypto::ed25519_signature& sig, const crypto::ed25519_public_key& signer)
+{
+  if (signer == crypto::ed25519_public_key::null())
+    return false;
+  std::string msg;
+  msg.reserve(BRIDGE_WIRE_V2_DOMAIN.size() + 32 + 8 + canonical.size());
+  msg.append(BRIDGE_WIRE_V2_DOMAIN);
+  msg.append(reinterpret_cast<const char*>(genesis.data), 32);
+  msg.append(reinterpret_cast<const char*>(key_id.data()), key_id.size());
+  msg.append(canonical);
+  return crypto_sign_verify_detached(sig.data, reinterpret_cast<const unsigned char*>(msg.data()), msg.size(),
+                                     signer.data) == 0;
+}
+
+std::optional<uint8_t> bridge_once_only_check(const bridge_wire_msg& m)
+{
+  switch (m.type)
+  {
+    case bridge_wire_type::propose: return 4;
+    case bridge_wire_type::ack_for: return 5;
+    case bridge_wire_type::round:
+      if (m.body.empty())
+        return std::nullopt;
+      if (m.leg == BRIDGE_LEG_PGW && static_cast<uint8_t>(m.body[0]) == PGW_ROUND1_OR_COMMIT)
+        return 1;
+      if (m.leg == BRIDGE_LEG_PGW && static_cast<uint8_t>(m.body[0]) == PGW_DKG_ECHO)
+        return 7;
+      if (m.leg == BRIDGE_LEG_PEVM && static_cast<uint8_t>(m.body[0]) == PEVM_HELLO && m.body.size() > 1)
+        return 6;
+      return std::nullopt;
+    default: return std::nullopt;
+  }
+}
+
+bool parse_bridge_frame_list(std::string_view ev, std::vector<bridge_signed_frame>& out)
+{
+  out.clear();
+  size_t at = 0;
+  while (at < ev.size())
+  {
+    if (ev.size() - at < 4)
+      return false;
+    const size_t len = read_u32_le(ev, at);
+    at += 4;
+    if (ev.size() - at < len || ev.size() - at - len < 64)
+      return false;
+    bridge_signed_frame f;
+    f.canonical.assign(ev.substr(at, len));
+    std::memcpy(f.sig.data, ev.data() + at + len, 64);
+    at += len + 64;
+    out.push_back(std::move(f));
+  }
+  return true;
+}
+
+std::string encode_bridge_frame_list(const std::vector<bridge_signed_frame>& frames)
+{
+  std::string out;
+  for (const auto& f : frames)
+  {
+    const uint32_t len = static_cast<uint32_t>(f.canonical.size());
+    for (int i = 0; i < 4; ++i)
+      out.push_back(static_cast<char>((len >> (8 * i)) & 0xff));
+    out.append(f.canonical);
+    out.append(reinterpret_cast<const char*>(f.sig.data), 64);
+  }
+  return out;
+}
+
+crypto::hash bridge_mint_tag()
+{
+  crypto::hash h;
+  keccak(reinterpret_cast<const uint8_t*>(BRIDGE_MINT_TAG_STRING.data()), BRIDGE_MINT_TAG_STRING.size(),
+         reinterpret_cast<uint8_t*>(h.data), sizeof(h.data));
+  return h;
+}
+
 std::string bridge_slash_message(network_type nettype, const tx_extra_bridge_slash& slash)
 {
   const crypto::hash& genesis = gateway_chain_binding(nettype);
   std::string buf;
+  if (slash.version >= tx_extra_bridge_slash::EVIDENCE_VERSION)
+  {
+    // "bridge_slash_evidence_v1" ‖ genesis ‖ version ‖ scheme ‖ evidence_kind ‖
+    // transcript_root (= SHA-256(evidence)) ‖ failing_check ‖ accused(u16) ‖ epoch ‖ height ‖ round_height
+    buf.reserve(BRIDGE_SLASH_EVIDENCE_DOMAIN.size() + 32 + 3 + 32 + 1 + 2 + 24);
+    buf.append(BRIDGE_SLASH_EVIDENCE_DOMAIN);
+    buf.append(reinterpret_cast<const char*>(&genesis), sizeof(genesis));
+    buf.push_back(static_cast<char>(slash.version));
+    buf.push_back(static_cast<char>(slash.scheme));
+    buf.push_back(static_cast<char>(slash.evidence_kind));
+    buf.append(reinterpret_cast<const char*>(&slash.transcript_root), sizeof(slash.transcript_root));
+    buf.push_back(static_cast<char>(slash.failing_check));
+    buf.push_back(static_cast<char>(slash.accused_index & 0xff));
+    buf.push_back(static_cast<char>((slash.accused_index >> 8) & 0xff));
+    append_u64_le(buf, slash.epoch);
+    append_u64_le(buf, slash.height);
+    append_u64_le(buf, slash.round_height);
+    return buf;
+  }
   buf.reserve(hashkey::BRIDGE_SLASH.size() + sizeof(genesis) + 1 + sizeof(slash.transcript_root) + 1 + 2 + 8 + 8);
   buf.append(hashkey::BRIDGE_SLASH);
   buf.append(reinterpret_cast<const char*>(&genesis), sizeof(genesis));
@@ -640,12 +854,264 @@ std::string bridge_slash_message(network_type nettype, const tx_extra_bridge_sla
   return buf;
 }
 
+namespace
+{
+  // The key ids a committee's signing runs are bound to on `leg`, from its attested keys.
+  std::vector<bridge_key_id> committee_key_ids(const std::vector<bridge_committee_key>* keys, uint8_t leg)
+  {
+    std::vector<bridge_key_id> ids;
+    if (!keys)
+      return ids;
+    for (const auto& k : *keys)
+      ids.push_back(leg == BRIDGE_LEG_PGW
+                        ? bridge_wire_key_id(leg, std::string_view{reinterpret_cast<const char*>(k.pgw_vk.data), 32})
+                        : bridge_wire_key_id(leg, std::string_view{reinterpret_cast<const char*>(k.pevm_address.data),
+                                                                   sizeof(k.pevm_address.data)}));
+    return ids;
+  }
+
+  // Kind 1: two different signed messages of one once-only slot from the accused.
+  bool verify_conflicting_frames(const tx_extra_bridge_slash& slash,
+                                 const std::vector<crypto::ed25519_public_key>& signer_keys, network_type nettype,
+                                 const std::vector<bridge_committee_key>* keys, std::string& reason)
+  {
+    std::vector<bridge_signed_frame> frames;
+    if (!parse_bridge_frame_list(slash.evidence, frames) || frames.size() != 2)
+    {
+      reason = "conflicting-frames evidence must be exactly two frames";
+      return false;
+    }
+    bridge_wire_msg a, b;
+    if (!parse_bridge_wire_msg(frames[0].canonical, a) || !parse_bridge_wire_msg(frames[1].canonical, b))
+    {
+      reason = "conflicting-frames evidence holds a frame that is not a canonical message";
+      return false;
+    }
+    if (a.leg != b.leg || a.epoch != b.epoch || a.payload_hash != b.payload_hash || a.attempt != b.attempt
+        || a.from != b.from || a.type != b.type)
+    {
+      reason = "the two frames are not for one slot";
+      return false;
+    }
+    const auto check = bridge_once_only_check(a);
+    if (!check || bridge_once_only_check(b) != check)
+    {
+      reason = "the frames are not of a message that may be sent only once";
+      return false;
+    }
+    if (frames[0].canonical == frames[1].canonical)
+    {
+      reason = "the two frames are the same message";
+      return false;
+    }
+    if (a.from != slash.accused_index || a.epoch != slash.epoch || a.leg != slash.scheme || *check != slash.failing_check)
+    {
+      reason = "the frames do not match the report (sender, epoch, leg or check)";
+      return false;
+    }
+    const auto& signer = signer_keys[slash.accused_index];
+    std::vector<bridge_key_id> candidates = committee_key_ids(keys, a.leg);
+    // A key-generation run has no key yet: its round-1 packages and echoes are signed for none.
+    if (*check == 1 || *check == 7)
+      candidates.push_back(BRIDGE_NO_KEY_ID);
+    const crypto::hash& genesis = gateway_chain_binding(nettype);
+    for (const auto& kid : candidates)
+      if (verify_bridge_wire_v2(genesis, kid, frames[0].canonical, frames[0].sig, signer)
+          && verify_bridge_wire_v2(genesis, kid, frames[1].canonical, frames[1].sig, signer))
+        return true;
+    reason = "the frames are not both signed by the accused for one key of its committee";
+    return false;
+  }
+
+  // Kind 3 (R10a): the accused approved a mint the chain contradicts.
+  bool verify_mint_approval(const tx_extra_bridge_slash& slash,
+                            const std::vector<crypto::ed25519_public_key>& signer_keys, network_type nettype,
+                            const std::vector<bridge_committee_key>* keys, const bridge_mint_view* mint,
+                            std::string& reason)
+  {
+    if (nettype == network_type::DEVNET)
+    {
+      reason = "mint approvals are not judged on devnet (no checkpoint finality)";
+      return false;
+    }
+    if (!keys || keys->empty() || !mint || !mint->resolve)
+    {
+      reason = "no committee key or chain view to judge a mint approval";
+      return false;
+    }
+    std::vector<bridge_signed_frame> frames;
+    bridge_wire_msg prop, ack;
+    if (!parse_bridge_frame_list(slash.evidence, frames) || frames.size() != 2
+        || !parse_bridge_wire_msg(frames[0].canonical, prop) || !parse_bridge_wire_msg(frames[1].canonical, ack))
+    {
+      reason = "mint-approval evidence must be two canonical frames";
+      return false;
+    }
+    if (prop.type != bridge_wire_type::propose || ack.type != bridge_wire_type::ack_for || prop.leg != BRIDGE_LEG_PEVM
+        || ack.leg != BRIDGE_LEG_PEVM || prop.epoch != ack.epoch || prop.payload_hash != ack.payload_hash
+        || prop.attempt != ack.attempt)
+    {
+      reason = "mint-approval evidence must be a Pevm proposal and an approval of one attempt";
+      return false;
+    }
+    if (ack.from != slash.accused_index || ack.epoch != slash.epoch || slash.scheme != BRIDGE_LEG_PEVM
+        || slash.failing_check != 9)
+    {
+      reason = "the approval does not match the report";
+      return false;
+    }
+    if (sha256_of(prop.body) != *reinterpret_cast<const crypto::hash*>(ack.body.data()))
+    {
+      reason = "the approval does not name the proposal";
+      return false;
+    }
+    if (prop.from >= signer_keys.size())
+    {
+      reason = "the proposal's sender is not in the committee";
+      return false;
+    }
+    const crypto::hash& genesis = gateway_chain_binding(nettype);
+    bool signed_ok = false;
+    for (const auto& kid : committee_key_ids(keys, BRIDGE_LEG_PEVM))
+      if (verify_bridge_wire_v2(genesis, kid, frames[0].canonical, frames[0].sig, signer_keys[prop.from])
+          && verify_bridge_wire_v2(genesis, kid, frames[1].canonical, frames[1].sig, signer_keys[ack.from]))
+        signed_ok = true;
+    if (!signed_ok)
+    {
+      reason = "the proposal and approval are not signed for the committee's wBDX key";
+      return false;
+    }
+    // abi.encode(MINT_TAG, chainId, contract, to, amount, beldexTxid, outputIndex): 7 words.
+    if (prop.body.size() != 7 * 32)
+    {
+      reason = "the proposal is not a mint";
+      return false;
+    }
+    const crypto::hash tag = bridge_mint_tag();
+    if (std::memcmp(prop.body.data(), tag.data, 32) != 0)
+    {
+      reason = "the proposal is not a mint (tag)";
+      return false;
+    }
+    const char* w = prop.body.data();
+    for (int i = 0; i < 28; ++i)
+      if (w[6 * 32 + i] != 0)
+      {
+        reason = "the proposal's output index is out of range";
+        return false;
+      }
+    const uint32_t output_index = (static_cast<uint32_t>(static_cast<uint8_t>(w[6 * 32 + 28])) << 24)
+                                | (static_cast<uint32_t>(static_cast<uint8_t>(w[6 * 32 + 29])) << 16)
+                                | (static_cast<uint32_t>(static_cast<uint8_t>(w[6 * 32 + 30])) << 8)
+                                | static_cast<uint32_t>(static_cast<uint8_t>(w[6 * 32 + 31]));
+    crypto::hash txid;
+    std::memcpy(txid.data, w + 5 * 32, 32);
+    const bridge_deposit dep = mint->resolve(txid, output_index);
+    if (!dep.found)
+    {
+      reason = "the cited deposit does not exist (a mint without a deposit is not judged)";
+      return false;
+    }
+    if (dep.height + BRIDGE_SLASH_DEPOSIT_DEPTH > mint->chain_height)
+    {
+      reason = "the cited deposit is not deep enough to judge";
+      return false;
+    }
+    // The amount word as a u64, if it fits.
+    bool fits = true;
+    for (int i = 0; i < 24; ++i)
+      if (w[4 * 32 + i] != 0)
+        fits = false;
+    uint64_t amount = 0;
+    for (int i = 24; i < 32; ++i)
+      amount = (amount << 8) | static_cast<uint8_t>(w[4 * 32 + i]);
+    if (dep.to_bridge_gateway && fits && amount == dep.amount)
+    {
+      reason = "the mint matches its deposit";
+      return false;
+    }
+    return true;
+  }
+
+  // An accuser-signed report (versions 0/2, or 3 with a bundle).
+  bool verify_bridge_slash_accusers(const tx_extra_bridge_slash& slash,
+                                    const std::vector<crypto::ed25519_public_key>& signer_keys, size_t threshold,
+                                    network_type nettype, std::string& reason)
+  {
+    // A reason two signed messages prove is proven by them, never by a vote.
+    if (slash.failing_check != 0 && slash.failing_check != 2 && slash.failing_check != 8)
+    {
+      reason = "check " + std::to_string(slash.failing_check) + " is proven by the accused's messages, not by accusers";
+      return false;
+    }
+    if (threshold == 0)
+    {
+      reason = "zero slash threshold";
+      return false;
+    }
+    if (slash.accusers.size() < threshold)
+    {
+      reason = "insufficient slash accusers (" + std::to_string(slash.accusers.size()) + " < required "
+               + std::to_string(threshold) + ")";
+      return false;
+    }
+    if (slash.accusers.size() > signer_keys.size())
+    {
+      reason = "more slash accusers than committee members";
+      return false;
+    }
+
+    // The exact bytes the off-chain committee signed.
+    const std::string msg = bridge_slash_message(nettype, slash);
+
+    // Distinct, strictly-ascending accuser indices (no double-count; canonical order),
+    // each ed25519 signature valid over `msg` under that member's signer_ed25519.
+    for (size_t i = 0; i < slash.accusers.size(); ++i)
+    {
+      const auto& a = slash.accusers[i];
+      if (a.voter_index >= signer_keys.size())
+      {
+        reason = "slash accuser index out of range";
+        return false;
+      }
+      if (i > 0 && slash.accusers[i - 1].voter_index >= a.voter_index)
+      {
+        reason = "slash accuser indices not strictly ascending";
+        return false;
+      }
+      // The accused cannot vouch for its own slashing: its signature would count toward the
+      // threshold that convicts it, so one fewer honest accuser would be needed.
+      if (a.voter_index == slash.accused_index)
+      {
+        reason = "the accused cannot be among its own accusers";
+        return false;
+      }
+      if (crypto_sign_verify_detached(a.signature.data,
+                                      reinterpret_cast<const unsigned char*>(msg.data()), msg.size(),
+                                      signer_keys[a.voter_index].data) != 0)
+      {
+        reason = "slash signature verification failed at accuser index " + std::to_string(a.voter_index);
+        return false;
+      }
+    }
+    return true;
+  }
+}
+
 bool verify_bridge_slash_evidence(const tx_extra_bridge_slash& slash,
                                   const std::vector<crypto::ed25519_public_key>& signer_keys,
-                                  size_t threshold, network_type nettype, std::string& reason)
+                                  size_t threshold, network_type nettype, std::string& reason,
+                                  const std::vector<bridge_committee_key>* keys, const bridge_mint_view* mint)
 {
-  // Only version 2 names a standby round, and it must name one.
-  if ((slash.version >= 2) != (slash.round_height != 0))
+  // Versions: 0 and 1 (an epoch committee's), 2 (a standby round's), 3 (carries its evidence;
+  // round_height 0 for an epoch committee's).
+  if (slash.version > tx_extra_bridge_slash::EVIDENCE_VERSION)
+  {
+    reason = "unknown slash report version " + std::to_string(slash.version);
+    return false;
+  }
+  // Version 2 names a standby round and must name one; versions 0 and 1 never do.
+  if ((slash.version == 2 && slash.round_height == 0) || (slash.version < 2 && slash.round_height != 0))
   {
     reason = "slash report version and standby round disagree";
     return false;
@@ -657,9 +1123,14 @@ bool verify_bridge_slash_evidence(const tx_extra_bridge_slash& slash,
     reason = "unattributed fault is not slashable evidence";
     return false;
   }
-  if (threshold == 0)
+  if (slash.failing_check > 9)
   {
-    reason = "zero slash threshold";
+    reason = "unknown failing check " + std::to_string(slash.failing_check);
+    return false;
+  }
+  if (slash.scheme != BRIDGE_LEG_PEVM && slash.scheme != BRIDGE_LEG_PGW)
+  {
+    reason = "unknown slash scheme";
     return false;
   }
   if (slash.accused_index >= signer_keys.size())
@@ -667,52 +1138,42 @@ bool verify_bridge_slash_evidence(const tx_extra_bridge_slash& slash,
     reason = "accused index out of committee range";
     return false;
   }
-  if (slash.accusers.size() < threshold)
+
+  if (slash.version < tx_extra_bridge_slash::EVIDENCE_VERSION)
+    return verify_bridge_slash_accusers(slash, signer_keys, threshold, nettype, reason);
+
+  if (slash.evidence.size() > MAX_BRIDGE_SLASH_EVIDENCE)
   {
-    reason = "insufficient slash accusers (" + std::to_string(slash.accusers.size()) + " < required "
-             + std::to_string(threshold) + ")";
+    reason = "slash evidence too large";
     return false;
   }
-  if (slash.accusers.size() > signer_keys.size())
+  if (sha256_of(slash.evidence) != slash.transcript_root)
   {
-    reason = "more slash accusers than committee members";
+    reason = "slash report does not commit to its evidence";
     return false;
   }
-
-  // The exact bytes the off-chain committee signed.
-  const std::string msg = bridge_slash_message(nettype, slash);
-
-  // Distinct, strictly-ascending accuser indices (no double-count; canonical order),
-  // each ed25519 signature valid over `msg` under that member's signer_ed25519.
-  for (size_t i = 0; i < slash.accusers.size(); ++i)
+  switch (slash.evidence_kind)
   {
-    const auto& a = slash.accusers[i];
-    if (a.voter_index >= signer_keys.size())
-    {
-      reason = "slash accuser index out of range";
+    case bridge_slash_evidence_kind::frames:
+      if (!slash.accusers.empty())
+      {
+        reason = "conflicting frames need no accusers";
+        return false;
+      }
+      return verify_conflicting_frames(slash, signer_keys, nettype, keys, reason);
+    case bridge_slash_evidence_kind::mint_approval:
+      if (!slash.accusers.empty())
+      {
+        reason = "a mint approval needs no accusers";
+        return false;
+      }
+      return verify_mint_approval(slash, signer_keys, nettype, keys, mint, reason);
+    case bridge_slash_evidence_kind::bundle:
+      return verify_bridge_slash_accusers(slash, signer_keys, threshold, nettype, reason);
+    default:
+      reason = "unknown slash evidence kind";
       return false;
-    }
-    if (i > 0 && slash.accusers[i - 1].voter_index >= a.voter_index)
-    {
-      reason = "slash accuser indices not strictly ascending";
-      return false;
-    }
-    // The accused cannot vouch for its own slashing: its signature would count toward the
-    // threshold that convicts it, so one fewer honest accuser would be needed.
-    if (a.voter_index == slash.accused_index)
-    {
-      reason = "the accused cannot be among its own accusers";
-      return false;
-    }
-    if (crypto_sign_verify_detached(a.signature.data,
-                                    reinterpret_cast<const unsigned char*>(msg.data()), msg.size(),
-                                    signer_keys[a.voter_index].data) != 0)
-    {
-      reason = "slash signature verification failed at accuser index " + std::to_string(a.voter_index);
-      return false;
-    }
   }
-  return true;
 }
 
 std::string bridge_rotation_ack_message(network_type nettype, const tx_extra_bridge_rotation_ack& ack)
