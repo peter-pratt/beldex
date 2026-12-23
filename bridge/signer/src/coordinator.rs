@@ -197,6 +197,9 @@ struct LiveSession {
     /// that verified under the group key against this node's own accepted proposal.
     signature: Option<Vec<u8>>,
     dist_acked: bool,
+    /// Members that said they run this attempt's signing round (a `Ready` for it), this node
+    /// included. A planned signer missing here when the Sign stage times out is excluded.
+    ready_seen: BTreeSet<u16>,
     /// Ticks spent in the current stage (for the timeout → retry rotation).
     ticks_in_stage: u32,
     last_stage: Stage,
@@ -227,6 +230,7 @@ impl LiveSession {
             nacked: false,
             signature: None,
             dist_acked: false,
+            ready_seen: BTreeSet::new(),
             ticks_in_stage: 0,
             last_stage: stage,
             last_attempt: attempt,
@@ -384,6 +388,9 @@ where
     /// Test builds only (`replay-heartbeat`, fault.rs).
     #[cfg(feature = "fault-injection")]
     replayer: crate::fault::Replayer,
+    /// Planned signers this node dropped from a signing attempt because they agreed to it but
+    /// never said they run the round, by committee index, and how often (shown on `/status`).
+    pub dropped_not_ready: BTreeMap<u16, u64>,
 }
 
 /// Holds new sessions back until the chain crosses a block boundary every node shares.
@@ -542,6 +549,7 @@ where
             replayer: Default::default(),
             attempt_floor: BTreeMap::new(),
             approved_before: BTreeMap::new(),
+            dropped_not_ready: BTreeMap::new(),
         }
     }
 
@@ -835,6 +843,12 @@ where
                 SessionMsg::Ready => {
                     let word = ReadyWord { session: msg.payload_hash, attempt: msg.attempt, step: self.steps };
                     self.ready.insert(msg.from, word);
+                    if let Some(live) = self.live.get_mut(&msg.payload_hash) {
+                        Self::sync_attempt(live);
+                        if msg.attempt == live.session.attempt() {
+                            live.ready_seen.insert(msg.from);
+                        }
+                    }
                     continue;
                 }
                 _ => {}
@@ -1246,6 +1260,9 @@ where
             if let Some(r) = next.filter(|r| !leaving && r.3 < self.stage_timeout_ticks) {
                 let word = ReadyWord { session: r.0, attempt: r.1, step: self.steps };
                 self.ready.insert(me, word);
+                if let Some(l) = self.live.get_mut(&r.0) {
+                    l.ready_seen.insert(me);
+                }
                 let m = Self::msg_for(&self.live[&r.0].session, me, SessionMsg::Ready);
                 // Repeated every step until the round starts, so a lost copy is replaced.
                 crate::wire::note_send_failure("session ready", net.broadcast(&m));
@@ -1274,6 +1291,28 @@ where
             if live.session.stage() != live.last_stage {
                 live.last_stage = live.session.stage();
                 live.ticks_in_stage = 0;
+            }
+
+            // Repeated every step until the round has a signature. Members move to a new
+            // attempt each on its own clock, a few steps apart, and one that gets there late
+            // dropped the first copies as belonging to an attempt it was not in yet: without
+            // the leader's proposal it cannot ACK, and without the others' ACKs it cannot reach
+            // the threshold, so the attempt failed for it alone. (The leader's proposal is
+            // already repeated in Consensus, below.)
+            if live.signature.is_none() && matches!(live.session.stage(), Stage::Consensus | Stage::Sign) {
+                if live.session.is_leader() && live.session.stage() == Stage::Sign {
+                    if let Some(p) = live.proposal.clone() {
+                        let m = Self::msg_for(&live.session, self.self_index, SessionMsg::Propose(p));
+                        crate::wire::note_send_failure("session propose", net.broadcast(&m));
+                    }
+                }
+                if live.acked && !live.nacked {
+                    if let Some(p) = &live.proposal {
+                        let body = if v2 { SessionMsg::AckFor(sha256(p)) } else { SessionMsg::Ack };
+                        let m = Self::msg_for(&live.session, self.self_index, body);
+                        crate::wire::note_send_failure("session ACK", net.broadcast(&m));
+                    }
+                }
             }
 
             match live.session.stage() {
@@ -1439,7 +1478,30 @@ where
                         Self::complete_verified(&mut self.complete, live, orch, report);
                         finished.push(*sk);
                     } else {
-                        let _ = live.session.on_timeout();
+                        // Planned signers that agreed but never said they run the round would
+                        // be picked again on every attempt: drop them. Only when some did say
+                        // so — if none did, this node is the one cut off, or held.
+                        let not_ready: Vec<u16> = match live.session.canonical_signers() {
+                            Some(signers) if live.session.stage() == Stage::Sign => {
+                                let quiet: Vec<u16> =
+                                    signers.iter().copied().filter(|m| !live.ready_seen.contains(m)).collect();
+                                if quiet.len() < signers.len() { quiet } else { Vec::new() }
+                            }
+                            _ => Vec::new(),
+                        };
+                        if not_ready.is_empty() {
+                            let _ = live.session.on_timeout();
+                        } else {
+                            eprintln!(
+                                "  signing attempt {}: members {not_ready:?} agreed to sign but never said they were ready; retrying without them",
+                                live.session.attempt()
+                            );
+                            for &m in &not_ready {
+                                *self.dropped_not_ready.entry(m).or_default() += 1;
+                            }
+                            let quiet: Vec<usize> = not_ready.iter().map(|&m| usize::from(m)).collect();
+                            let _ = live.session.on_sign_timeout(&quiet);
+                        }
                         live.ticks_in_stage = 0;
                     }
                 }
@@ -1548,6 +1610,7 @@ where
             // skipped and the member starts the round before its signers.
             live.ticks_in_stage = 0;
             live.last_stage = live.session.stage();
+            live.ready_seen.clear();
         }
     }
 
@@ -2673,6 +2736,8 @@ mod tests {
         dead: u32,
         /// Members that agree to every proposal but take part in no round.
         mute: u32,
+        /// Members that say they run their first round, then stop for good (frozen in it).
+        stalls: u32,
         /// Members that stop for good at this time.
         dies: u32,
         dies_ms: u64,
@@ -2730,9 +2795,15 @@ mod tests {
                         return;
                     }
                     let (c, r, res) = (clock.clone(), rounds, result.clone());
+                    let stalled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let stop = stalled.clone();
                     let sign = move |_leg: Leg, message: &[u8], signers: &[u16], attempt: u32| -> Result<Vec<u8>, String> {
                         if cfg.mute >> i & 1 == 1 {
                             return Err("mute".into());
+                        }
+                        if cfg.stalls >> i & 1 == 1 {
+                            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return Err("stalled".into());
                         }
                         let key = (message.to_vec(), attempt);
                         let began = c.now();
@@ -2775,7 +2846,10 @@ mod tests {
                     coord.open_gate = Some(OpenGate::new(OpenGate::blocks_for(n, t, stage_ticks, poll_ms / 1000, 30)));
                     let mut orch = Orchestrator::new();
                     let mut net = SimBus { queues, clock: clock.clone(), index: i, latency_ms: 50, mute: cfg.mute >> i & 1 == 1 };
-                    while clock.now() < (if cfg.dies >> i & 1 == 1 { cfg.dies_ms } else { cfg.limit_ms }) && landed.lock().unwrap().len() < duties.len() {
+                    while clock.now() < (if cfg.dies >> i & 1 == 1 { cfg.dies_ms } else { cfg.limit_ms })
+                        && landed.lock().unwrap().len() < duties.len()
+                        && !stalled.load(std::sync::atomic::Ordering::Relaxed)
+                    {
                         let now = clock.sleep_until(i, clock.now() + cfg.base_ms + rng.below(cfg.work_ms + 1));
                         for (d, seen) in duties.iter().zip(&seen) {
                             if now >= *seen {
@@ -2803,7 +2877,7 @@ mod tests {
 
     const SIM: SimConfig = SimConfig {
         size: (6, 4), stage_ticks: 4, duties: 2, base_ms: 0, work_ms: 3_000, round_wait_ms: 60_000, start_ms: 0, limit_ms: 3_600_000,
-        seen_ms: 0, dead: 0, mute: 0, dies: 0, dies_ms: 0,
+        seen_ms: 0, dead: 0, mute: 0, stalls: 0, dies: 0, dies_ms: 0,
     };
 
     /// Duties open together, and each member steps on its own clock: members that judged a
@@ -2839,6 +2913,39 @@ mod tests {
                 for seed in 1..=30 {
                     let r = simulate(seed, SimConfig { duties, ..cfg });
                     assert_eq!(r.landed_ms.len(), duties, "{name}, duties {duties} seed {seed}: {:?}", r.log);
+                }
+            }
+        }
+    }
+
+    /// A signer that agrees to a proposal and then never says it runs the round was picked
+    /// again on every attempt: the timeout excluded the leader, not it, so one such member
+    /// held a duty for up to an hour, and two often for longer. It is excluded instead, and a
+    /// duty signs on the next attempt (ten ticks a stage, the default).
+    #[test]
+    fn a_signer_that_agrees_but_never_says_ready_is_dropped() {
+        let ten = SimConfig { stage_ticks: 10, ..SIM };
+        let cases = [
+            ("member 0", SimConfig { mute: 0b1, ..ten }),
+            ("member 1", SimConfig { mute: 0b10, ..ten }),
+            ("members 1 and 2", SimConfig { mute: 0b110, ..ten }),
+            // 4 is needed only once 3 is dropped: found one after the other.
+            ("members 3 and 4", SimConfig { mute: 0b11000, ..ten }),
+            // Said it runs the round, then froze in it: the others' round fails waiting for it.
+            ("member 1 stops in the round", SimConfig { stalls: 0b10, ..ten }),
+        ];
+        for (name, cfg) in cases {
+            for duties in [1, 2, 4] {
+                for seed in 1..=30 {
+                    let r = simulate(seed, SimConfig { duties, ..cfg });
+                    assert_eq!(r.landed_ms.len(), duties, "{name}, duties {duties} seed {seed}: {:?}", r.log);
+                    let last = r.landed_ms.iter().max().unwrap();
+                    // One frozen in a round holds that round up, so its duty signs in the next
+                    // slot, where it no longer answers at all.
+                    let bound = if cfg.stalls != 0 { 420_000 } else { 300_000 };
+                    if duties == 1 {
+                        assert!(*last < bound, "{name}, seed {seed}: signed at {last} ms");
+                    }
                 }
             }
         }
@@ -2975,13 +3082,16 @@ mod tests {
         bus.node(leader).send_to(me as u16, &wmsg(&duty, 0, leader, SessionMsg::Propose(p2))).unwrap();
         restarted.coord.step(&mut restarted.orch, &mut restarted.net);
 
-        let approvals: Vec<WireMsg> = bus
+        let mut approvals: Vec<SessionMsg> = bus
             .sent_by(me)
             .into_iter()
             .filter(|m| m.attempt == 0 && matches!(m.body, SessionMsg::AckFor(_) | SessionMsg::Ack))
+            .map(|m| m.body)
             .collect();
+        // An approval is repeated until the round has a signature: copies are the same one.
+        approvals.dedup();
         assert_eq!(approvals.len(), 1, "one approval in the attempt: {approvals:?}");
-        assert_eq!(approvals[0].body, SessionMsg::AckFor(sha256(&p)), "and it names what it approved");
+        assert_eq!(approvals[0], SessionMsg::AckFor(sha256(&p)), "and it names what it approved");
     }
 
     #[test]

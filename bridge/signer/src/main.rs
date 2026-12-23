@@ -5775,6 +5775,14 @@ where
         status.set("wbdx_key_replaced_on", serde_json::json!(mint_key_replaced.iter().collect::<Vec<_>>()));
         status.set("gateway_key_replaced", release_key_replaced);
         status.problem("solvency_hold", coord.hold.clone());
+        // Members dropped from a signing attempt for agreeing but never saying they were
+        // ready, by master node key, so one that keeps doing it shows up.
+        let dropped: serde_json::Map<String, serde_json::Value> = coord
+            .dropped_not_ready
+            .iter()
+            .filter_map(|(&m, &n)| coord.committee.members.get(usize::from(m)).map(|k| (hex(k), n.into())))
+            .collect();
+        status.set("signers_dropped_not_ready", dropped);
         // Re-read the committee about once a minute. A transport error is not a change —
         // only a view that parses and differs counts, or a blip would stall the node.
         if !committee_changed && ticks % 12 == 0 {

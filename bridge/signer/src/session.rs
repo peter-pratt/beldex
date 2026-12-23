@@ -556,6 +556,24 @@ impl Session {
         Ok(())
     }
 
+    /// The Sign stage timed out with the signer set settled, and the round never ran because
+    /// `not_ready` (planned signers) never said they run it: they ACKed, then went quiet.
+    /// Excluding the leader would not help, since they are picked again on every attempt, so
+    /// exclude them instead and retry. Anything else is an ordinary [`Self::on_timeout`].
+    pub fn on_sign_timeout(&mut self, not_ready: &[usize]) -> Result<(), SessionError> {
+        self.ensure_live()?;
+        if self.stage == Stage::Sign {
+            let planned = self.canonical_signers().unwrap_or_default();
+            let silent: Vec<usize> =
+                not_ready.iter().copied().filter(|&m| planned.contains(&(m as u16))).collect();
+            if !silent.is_empty() {
+                self.retry_without(&silent);
+                return Ok(());
+            }
+        }
+        self.on_timeout()
+    }
+
     /// Members still eligible to participate (not excluded as a failed leader).
     fn eligible_count(&self) -> usize {
         self.members.len() - self.excluded.len()
@@ -597,6 +615,7 @@ impl Session {
 
     /// A failed attempt whose leader was live: exclude the members that stayed silent, keep
     /// the leader, and restart at Consensus. Aborts if fewer than `t+1` members remain.
+    /// A leader that is itself among them is replaced, as in [`Self::retry`].
     fn retry_without(&mut self, silent: &[usize]) {
         self.excluded.extend(silent.iter().copied());
         if self.eligible_count() < self.threshold {
@@ -604,6 +623,14 @@ impl Session {
             return;
         }
         self.id.attempt = self.id.attempt.wrapping_add(1);
+        if self.excluded.contains(&self.leader) {
+            let Some(new_leader) = Self::pick_leader(self.members.len(), &self.id, &self.excluded)
+            else {
+                self.stage = Stage::Aborted;
+                return;
+            };
+            self.leader = new_leader;
+        }
         for &m in silent {
             self.transcript.push(TranscriptEntry::Retry { attempt: self.id.attempt, excluded: m });
         }
@@ -723,6 +750,57 @@ mod tests {
         assert_eq!(set.len(), 4);
         s.on_ack(silent).unwrap();
         assert_eq!(s.ack_count(), 5, "its late ACK is ignored");
+    }
+
+    /// A planned signer that ACKed and then never said it runs the round is excluded, and the
+    /// leader, which did its part, stays. Before, the leader was excluded and the same signer
+    /// picked again on every attempt.
+    #[test]
+    fn a_sign_timeout_excludes_the_signer_that_never_said_ready() {
+        let mut s = start_session(6, 4);
+        let leader = s.leader();
+        for m in 0..6 { s.on_ack(m).unwrap(); }
+        let planned = s.canonical_signers().unwrap();
+        let quiet = planned.iter().map(|&m| m as usize).find(|&m| m != leader).unwrap();
+
+        s.on_sign_timeout(&[quiet]).unwrap();
+        assert_eq!(s.stage(), Stage::Consensus);
+        assert_eq!(s.attempt(), 1);
+        assert_eq!(s.leader(), leader);
+        for m in 0..6 { s.on_ack(m).unwrap(); }
+        let set = s.canonical_signers().unwrap();
+        assert!(!set.contains(&(quiet as u16)));
+        assert_eq!(set.len(), 4);
+    }
+
+    /// The leader can be the one that went quiet: it is replaced, as on any failed attempt.
+    #[test]
+    fn a_sign_timeout_replaces_a_leader_that_never_said_ready() {
+        // A session whose leader is one of the four planned signers.
+        let c = committee(6, 4, 2);
+        let mut s = (0u8..=255)
+            .map(|h| Session::start(&c, Leg::Pgw, b"release-tx".to_vec(), [h; 32], 0).unwrap())
+            .find(|s| s.leader() < 4)
+            .unwrap();
+        let leader = s.leader();
+        for m in 0..6 { s.on_ack(m).unwrap(); }
+        assert!(s.canonical_signers().unwrap().contains(&(leader as u16)));
+        s.on_sign_timeout(&[leader]).unwrap();
+        assert_eq!(s.stage(), Stage::Consensus);
+        assert_ne!(s.leader(), leader);
+    }
+
+    /// Members that are not planned signers never say they run the round, so they are not
+    /// suspects: that is an ordinary timeout.
+    #[test]
+    fn a_sign_timeout_ignores_members_outside_the_signer_set() {
+        let mut s = start_session(6, 4);
+        let leader = s.leader();
+        for m in 0..6 { s.on_ack(m).unwrap(); }
+        let planned = s.canonical_signers().unwrap();
+        let outside: Vec<usize> = (0..6).filter(|m| !planned.contains(&(*m as u16))).collect();
+        s.on_sign_timeout(&outside).unwrap();
+        assert_ne!(s.leader(), leader, "the ordinary timeout rotates the leader");
     }
 
     /// Below `threshold` ACKs the leader is the suspect, as before.
