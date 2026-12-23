@@ -175,7 +175,7 @@ cmd_node() {
 
 Next, for seat $seat:
   1. Fill in $env (every <...>), and for testnet set
-     BRIDGE_SIGNER_BRIDGE_EPOCH_BLOCKS=360 and BRIDGE_SIGNER_COMMITTEE_THRESHOLD=3.
+     BRIDGE_SIGNER_BRIDGE_EPOCH_BLOCKS=360 and BRIDGE_SIGNER_COMMITTEE_THRESHOLD=6.
      On testnet, also turn on probe deposits in $standby: BRIDGE_SIGNER_PROBE_EVERY_SECS=3600,
      BRIDGE_SIGNER_PROBE_CHAIN_ID=97 and BRIDGE_SIGNER_PROBE_EVM_ADDRESS (the team's probe address).
   2. Start the seat's fee wallet (beldex-wallet-rpc --rpc-login user:password --rpc-bind-ip 127.0.0.1),

@@ -4609,16 +4609,16 @@ TEST(GatewayStandbyRounds, a_rotation_ack_is_judged_against_the_rounds_committee
   EXPECT_EQ(cur.observed_key_epoch[0].key_epoch, 1u);
 }
 
-// Testnet runs the bridge at a small scale (15 seats, 5 sign with 3, 3-hour epochs, 10k bond);
+// Testnet runs the bridge at a small scale (25 seats, 10 sign with 6, 3-hour epochs, 1k bond);
 // mainnet keeps its governance values. Every network's timings must still fit together.
 TEST(GatewayBridgeNetworkParams, testnet_runs_a_small_bridge_and_mainnet_is_unchanged)
 {
   using namespace cryptonote;
-  EXPECT_EQ(bridge_committee_size(network_type::TESTNET), 5u);
-  EXPECT_EQ(bridge_committee_threshold(network_type::TESTNET), 3u);
-  EXPECT_EQ(bridge_activation_floor(network_type::TESTNET), 10u);
+  EXPECT_EQ(bridge_committee_size(network_type::TESTNET), 10u);
+  EXPECT_EQ(bridge_committee_threshold(network_type::TESTNET), 6u);
+  EXPECT_EQ(bridge_activation_floor(network_type::TESTNET), 16u);
   EXPECT_EQ(bridge_epoch_blocks(network_type::TESTNET), 360u);
-  EXPECT_EQ(bridge_bond(network_type::TESTNET), 10'000 * beldex::COIN);
+  EXPECT_EQ(bridge_bond(network_type::TESTNET), 1'000 * beldex::COIN);
 
   EXPECT_EQ(bridge_committee_size(network_type::MAINNET), 20u);
   EXPECT_EQ(bridge_committee_threshold(network_type::MAINNET), 14u);
@@ -4633,6 +4633,10 @@ TEST(GatewayBridgeNetworkParams, testnet_runs_a_small_bridge_and_mainnet_is_unch
     EXPECT_LE(bridge_committee_threshold(n), bridge_committee_size(n));
     EXPECT_GT(2 * bridge_committee_threshold(n), bridge_committee_size(n)); // a majority signs
     EXPECT_GE(bridge_activation_floor(n), bridge_committee_size(n));
+    // A standby takes at most n - t of the live committee's operators, so the floor leaves it
+    // t others. The local nets run more seats than their floor when they test the standby.
+    if (!is_local_bridge_net(n))
+      EXPECT_GE(bridge_activation_floor(n), bridge_committee_size(n) + bridge_committee_threshold(n));
     EXPECT_EQ(bridge_epoch_blocks(n) % bridge_standby_round_blocks(n), 0u);
     EXPECT_LE(bridge_standby_round_window_blocks(n), bridge_standby_round_blocks(n));
     EXPECT_GE(bridge_standby_max_rounds(n), 1u);

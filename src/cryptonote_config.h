@@ -382,9 +382,11 @@ enum network_type : uint8_t
 // on devnet, so devnet exercises the real bond rule. Mainnet uses the
 // governance-approved constants above.
 //
-// Testnet runs the whole automation at a small scale before mainnet: ~15 seats with a
-// committee of 5 that signs with 3, an epoch of 360 blocks (~3 h) so a day sees several
-// rotations, a 10k bond, and standby and takeover timings shrunk to fit that epoch.
+// Testnet runs the whole automation at a small scale before mainnet: ~25 seats with a
+// committee of 10 that signs with 6, an epoch of 360 blocks (~3 h) so a day sees several
+// rotations, a 1k bond, and standby and takeover timings shrunk to fit that epoch. Its floor
+// is the committee plus the threshold: a standby takes at most n - t members of the live
+// committee, so it needs t operators outside it.
 constexpr bool is_local_bridge_net(network_type n)
 {
   return n == network_type::DEVNET || n == network_type::FAKECHAIN;
@@ -395,24 +397,24 @@ constexpr bool is_testnet_bridge(network_type n)
 }
 constexpr uint64_t bridge_activation_floor(network_type n)
 {
-  return is_local_bridge_net(n) ? 6 : is_testnet_bridge(n) ? 10 : BRIDGE_ACTIVATION_FLOOR;
+  return is_local_bridge_net(n) ? 6 : is_testnet_bridge(n) ? 16 : BRIDGE_ACTIVATION_FLOOR;
 }
 constexpr uint64_t bridge_committee_size(network_type n) // n
 {
-  return is_local_bridge_net(n) ? 6 : is_testnet_bridge(n) ? 5 : BRIDGE_COMMITTEE_SIZE;
+  return is_local_bridge_net(n) ? 6 : is_testnet_bridge(n) ? 10 : BRIDGE_COMMITTEE_SIZE;
 }
 constexpr uint64_t bridge_committee_threshold(network_type n) // t+1
 {
-  return is_local_bridge_net(n) ? 4 : is_testnet_bridge(n) ? 3 : BRIDGE_COMMITTEE_THRESHOLD;
+  return is_local_bridge_net(n) ? 4 : is_testnet_bridge(n) ? 6 : BRIDGE_COMMITTEE_THRESHOLD;
 }
 constexpr uint64_t bridge_epoch_blocks(network_type n)
 {
   return is_local_bridge_net(n) ? 120 : is_testnet_bridge(n) ? 360 : BRIDGE_EPOCH_BLOCKS;
 }
-// The bond a bridge seat locks. Testnet's is a tenth of mainnet's.
+// The bond a bridge seat locks. Testnet's is a hundredth of mainnet's.
 constexpr uint64_t bridge_bond(network_type n)
 {
-  return is_testnet_bridge(n) ? BRIDGE_BOND / 10 : BRIDGE_BOND;
+  return is_testnet_bridge(n) ? BRIDGE_BOND / 100 : BRIDGE_BOND;
 }
 // Blocks a standby owner's takeover of the bridge gateway must wait after it begins, so a
 // live owner can cancel it: an hour at 30s blocks on public networks, a few minutes on
