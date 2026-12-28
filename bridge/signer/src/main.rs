@@ -2746,8 +2746,47 @@ fn run_handover_submit() -> Result<(), String> {
         let info = daemon.call("get_gateway_info", serde_json::json!({ "gateway_address": gateway })).ok()?;
         Some(info.get("owner_key")?.as_str()?.to_ascii_lowercase())
     };
-    // A Pgw this process checked: its certificate's epoch and wBDX signer address.
+    // A Pgw this process checked: its certificate's epoch and wBDX signer address. A record on
+    // disk was only ever built for a checked key, so its key is taken as checked again after a
+    // restart: a hand-over dropped for a rebuild (below) can then be built again even though
+    // the activations that first named the key have stopped.
     let mut verified: std::collections::BTreeMap<String, (u64, String)> = Default::default();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for path in entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")) {
+            let Some(owner) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else { continue };
+            if let Some(rec) = load(&owner).filter(|r| r.get("done").is_none()) {
+                if let (Some(e), Some(sg)) = (rec["key_epoch"].as_u64(), rec["signer"].as_str()) {
+                    verified.insert(owner, (e, sg.to_ascii_lowercase()));
+                }
+            }
+        }
+    }
+    // Where dropped hand-overs are kept, for the record.
+    let stale_dir = dir.join("stale");
+    // Unfreeze the coins a dropped hand-over reserved, and move its record aside: the next
+    // build for its owner starts from the wallet's coins as they are now.
+    let drop_record = |owner: &str, rec: &serde_json::Value, why: &str| {
+        let kis: Vec<String> = rec["key_images"].as_array().map(|a| a.iter().filter_map(|k| k.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        if !kis.is_empty() {
+            match wallet.call("gateway_release_inputs", serde_json::json!({ "key_images": kis })) {
+                Ok(r) => println!("  released {} reserved coin(s) of the hand-over to {owner}", r.get("released").and_then(|x| x.as_u64()).unwrap_or(0)),
+                Err(e) => eprintln!("  could not release the reserved coins of the hand-over to {owner}: {e:?}"),
+            }
+        }
+        let _ = std::fs::create_dir_all(&stale_dir);
+        let to = stale_dir.join(format!("{owner}-{}.json", unix_now()));
+        match std::fs::rename(file(owner), &to) {
+            Ok(()) => println!("dropped the hand-over to {owner} ({why}); kept as {}; the committee signs a fresh one", to.display()),
+            Err(e) => eprintln!("  could not move the hand-over to {owner} aside: {e}"),
+        }
+    };
+    // Failed sends in a row, per owner: an alarm on /status after a few (each try is ~10 s).
+    let mut send_failures: std::collections::BTreeMap<String, (u32, String)> = Default::default();
+    const SEND_FAILURE_ALARM: u32 = 3;
+    let mut rebuilds: u64 = 0;
+    // A hand-over built but not sent for this long is dropped and its coins released: the
+    // rotation it was for was vetoed or replaced. If it is still wanted it is simply built again.
+    let abandon_after: u64 = std::env::var("BRIDGE_SIGNER_HANDOVER_ABANDON_SECS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(48 * 3600);
     let mut swept = Instant::now();
     let status = StatusBoard::start("handover-submit");
     // Below this many atomic units a wallet is reported low (unset: not checked).
@@ -2764,8 +2803,12 @@ fn run_handover_submit() -> Result<(), String> {
                     (None, Some((epoch, signer))) => wallet
                         .call(
                             "gateway_update_descriptor",
+                            // reserve_inputs: the wallet freezes the coins this pays with, so
+                            // nothing else it sends (acks, another hand-over) spends them while
+                            // the signed hand-over waits out the rotation timelock.
                             serde_json::json!({ "gateway_id": gateway, "owner_key_type": "eddsa", "owner_key": o,
-                                                "bridge_reserve": true, "meta_info": "bridge reserve", "priority": 1 }),
+                                                "bridge_reserve": true, "meta_info": "bridge reserve", "priority": 1,
+                                                "reserve_inputs": true }),
                         )
                         .map_err(|e| format!("wallet: {e:?}"))
                         .and_then(|b| {
@@ -2773,6 +2816,7 @@ fn run_handover_submit() -> Result<(), String> {
                                 "owner": o, "key_epoch": epoch, "signer": signer,
                                 "tx_blob": b.get("tx_blob"), "tx_metadata": b.get("tx_metadata"),
                                 "hash_to_sign": b.get("hash_to_sign"), "fee": b.get("fee"),
+                                "key_images": b.get("key_images"), "built_at": unix_now(),
                             });
                             save(&o, &rec)?;
                             println!("built the hand-over to {o} (key epoch {epoch}), hash {}", rec["hash_to_sign"]);
@@ -2899,15 +2943,28 @@ fn run_handover_submit() -> Result<(), String> {
         for path in entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")) {
             let Some(owner) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else { continue };
             let Some(mut rec) = load(&owner) else { continue };
-            if rec.get("done").is_some() || rec.get("sig").is_none() {
+            if rec.get("done").is_some() {
                 continue;
             }
             if rec.get("tx_hash").is_some() {
                 if owner_now().as_deref() == Some(owner.as_str()) {
                     rec["done"] = serde_json::json!(true);
                     let _ = save(&owner, &rec);
+                    send_failures.remove(&owner);
                     println!("hand-over done: the gateway's owner is now {owner}");
                 }
+                continue;
+            }
+            // Never sent and long forgotten: release what it holds.
+            let built_at = rec["built_at"].as_u64().or_else(|| {
+                std::fs::metadata(&path).and_then(|m| m.modified()).ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs())
+            });
+            if built_at.is_some_and(|t| unix_now().saturating_sub(t) > abandon_after) {
+                drop_record(&owner, &rec, &format!("not sent {}h after it was built", abandon_after / 3600));
+                send_failures.remove(&owner);
+                continue;
+            }
+            if rec.get("sig").is_none() {
                 continue;
             }
             let signer = rec["signer"].as_str().unwrap_or_default().to_ascii_lowercase();
@@ -2928,11 +2985,72 @@ fn run_handover_submit() -> Result<(), String> {
                 Ok(r) => {
                     rec["tx_hash"] = r.get("tx_hash").cloned().unwrap_or_default();
                     let _ = save(&owner, &rec);
+                    send_failures.remove(&owner);
                     println!("sent the hand-over to {owner}: tx {}", rec["tx_hash"]);
                 }
-                Err(e) => eprintln!("  sending the hand-over to {owner} failed (tried again): {e:?}"),
+                // Its coins were spent by something else since it was built: this transaction
+                // can never be valid again, and its signature covers those coins, so resending
+                // it is useless. Drop it; the outgoing committee signs a rebuilt one.
+                // (Unless it is this very hand-over that spent them: sent before, by a run that
+                // stopped before it could note so.)
+                Err(_) if owner_now().as_deref() == Some(owner.as_str()) => {
+                    rec["done"] = serde_json::json!(true);
+                    let _ = save(&owner, &rec);
+                    send_failures.remove(&owner);
+                    println!("hand-over done: the gateway's owner is now {owner} (sent by an earlier run)");
+                }
+                Err(e) if spent_inputs_error(&format!("{e:?}")) => {
+                    eprintln!("  sending the hand-over to {owner} failed, its coins are already spent: {e:?}");
+                    drop_record(&owner, &rec, "its coins were spent before it could be sent");
+                    send_failures.remove(&owner);
+                    rebuilds += 1;
+                }
+                Err(e) => {
+                    let n = send_failures.entry(owner.clone()).or_default();
+                    n.0 += 1;
+                    n.1 = format!("{e:?}");
+                    eprintln!("  sending the hand-over to {owner} failed (try {}, tried again): {e:?}", n.0);
+                }
             }
         }
+        status.set("handover_rebuilds", rebuilds);
+        let failing: Vec<String> = send_failures
+            .iter()
+            .filter(|(_, (n, _))| *n >= SEND_FAILURE_ALARM)
+            .map(|(o, (n, e))| format!("{o}: {n} failed sends, last: {e}"))
+            .collect();
+        status.problem("handover_send_failing", (!failing.is_empty()).then(|| failing.join("; ")));
+    }
+}
+
+/// A send the daemon refused because a coin the transaction spends is already spent (or is
+/// otherwise not spendable): resending the same transaction can never succeed.
+#[cfg(feature = "serve-live")]
+fn spent_inputs_error(e: &str) -> bool {
+    let e = e.to_ascii_lowercase();
+    e.contains("double spend") || e.contains("invalid inputs") || e.contains("key image already spent")
+}
+
+#[cfg(feature = "serve-live")]
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+#[cfg(all(test, feature = "serve-live"))]
+mod handover_submit_tests {
+    use super::spent_inputs_error;
+
+    #[test]
+    fn a_spent_coin_is_told_apart_from_other_send_failures() {
+        // What the wallet returned for the devnet hand-overs whose coins were spent first.
+        assert!(spent_inputs_error(
+            r#"Rpc { code: -4, message: "Failed to commit gateway update tx: Transaction was rejected by daemon: Verification failed, connection should be dropped, TX should NOT be relayed, Double spend TX, Invalid inputs" }"#
+        ));
+        assert!(spent_inputs_error("key image already spent"));
+        // Failures a resend can get past are not reasons to drop a signed hand-over.
+        assert!(!spent_inputs_error(r#"Transport("connection refused")"#));
+        assert!(!spent_inputs_error(r#"Rpc { code: -4, message: "Failed to commit gateway update tx: bad owner signature" }"#));
+        assert!(!spent_inputs_error(r#"Rpc { code: -37, message: "not enough unlocked money" }"#));
     }
 }
 
@@ -5765,7 +5883,16 @@ where
     // A rotation handed off but not taken by the contract is signed again after this long
     // (see the hand-offs below), read on its own clients.
     const ROTATE_LAND_GRACE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+    // How long a signed gateway hand-over may stay off chain, once wBDX has moved, before the
+    // committee signs it again. The submitter sends within ~10 s of wBDX moving, and a sent one
+    // lands in a block or two, so this only fires when the signed one cannot be sent.
+    let handover_resign_grace = std::time::Duration::from_secs(
+        std::env::var("BRIDGE_SIGNER_HANDOVER_RESIGN_SECS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(10 * 60),
+    );
     let mut rotate_done_since: BTreeMap<beldex_bridge_signer::orchestrator::DutyKey, std::time::Instant> = BTreeMap::new();
+    // A gateway hand-over this committee signed, by when it was first seen signed while the
+    // gateway was still this key's: re-signed after HANDOVER_RESIGN_GRACE (see below).
+    let mut handover_done_since: BTreeMap<beldex_bridge_signer::orchestrator::DutyKey, std::time::Instant> = BTreeMap::new();
     let rotation_check_rpcs: BTreeMap<u64, (HttpJsonRpc, [u8; 20])> =
         configs.iter().map(|c| (c.chain_id, (HttpJsonRpc::new(c.rpc_url.clone()), c.contract))).collect();
     // The bus the incoming committee publishes its activations to (the mint bus). A standby
@@ -6238,6 +6365,22 @@ where
                             hex(&to),
                             hex(&r.pgw_vk)
                         );
+                    }
+                    // Signed, yet wBDX has moved and the gateway is still this key's: the
+                    // submitter could not send what was signed (its coins were spent first, so
+                    // it dropped it) or never got the signature. Sign again: the submitter
+                    // hands out the same build if it still holds one, or a fresh one.
+                    if orch.status(&d.key()) == Some(beldex_bridge_signer::orchestrator::DutyStatus::Done) {
+                        let since = *handover_done_since.entry(d.key()).or_insert_with(std::time::Instant::now);
+                        if since.elapsed() >= handover_resign_grace && orch.reopen(&d.key()) {
+                            handover_done_since.remove(&d.key());
+                            eprintln!(
+                                "!! gateway hand-over to {} (epoch {}) still not on chain {}s after it was signed: signing it again",
+                                hex(&r.pgw_vk),
+                                r.epoch,
+                                since.elapsed().as_secs()
+                            );
+                        }
                     }
                     ingest(orch, d);
                 }

@@ -3611,6 +3611,51 @@ namespace {
     res.tx_metadata  = ptx_to_string(ptx);
     res.tx_blob      = oxenc::to_hex(cryptonote::tx_to_blob(ptx.tx));
     res.fee          = ptx.fee;
+    for (const auto& in : ptx.tx.vin)
+      if (auto* k = std::get_if<cryptonote::txin_to_key>(&in))
+        res.key_images.push_back(tools::type_to_hex(k->k_image));
+
+    // The update waits for the outgoing owner's signature, which can take as long as a
+    // rotation's timelock. If this wallet spent one of its coins meanwhile (an ack, another
+    // update), the signed tx would be a double spend and could never be sent. Freeze them.
+    if (req.reserve_inputs)
+    {
+      for (size_t idx : ptx.selected_transfers)
+        m_wallet->freeze(idx);
+      try { m_wallet->store(); }
+      catch (const std::exception& e) { MWARNING("Could not save the wallet after reserving gateway update inputs: " << e.what()); }
+    }
+    return res;
+  }
+
+  GATEWAY_RELEASE_INPUTS::response wallet_rpc_server::invoke(GATEWAY_RELEASE_INPUTS::request&& req)
+  {
+    require_open();
+    GATEWAY_RELEASE_INPUTS::response res{};
+    res.released = 0;
+    for (const auto& hex : req.key_images)
+    {
+      crypto::key_image ki;
+      if (!tools::hex_to_type(hex, ki))
+        throw wallet_rpc_error{error_code::WRONG_KEY_IMAGE, "Invalid key image: " + hex};
+      try
+      {
+        if (m_wallet->frozen(ki))
+        {
+          m_wallet->thaw(ki);
+          ++res.released;
+        }
+      }
+      catch (const std::exception&)
+      {
+        // Not this wallet's, or no longer known: nothing to release.
+      }
+    }
+    if (res.released)
+    {
+      try { m_wallet->store(); }
+      catch (const std::exception& e) { MWARNING("Could not save the wallet after releasing gateway update inputs: " << e.what()); }
+    }
     return res;
   }
 

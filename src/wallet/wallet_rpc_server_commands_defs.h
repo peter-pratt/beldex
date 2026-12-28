@@ -2638,6 +2638,7 @@ sticky and consensus rejects an update that would clear it.)";
       uint32_t           account_index;    // (Optional) Pay the fee from this account index. (Defaults to 0)
       std::set<uint32_t> subaddr_indices;  // (Optional) Pay the fee from this set of subaddresses. (Defaults to 0)
       uint32_t           priority;         // Set a priority for the transaction. Accepted values are: 0-4.
+      bool               reserve_inputs;   // (Optional) Freeze the coins this tx spends, so nothing else this wallet builds can spend them while the tx waits for its owner signature. Release them with `gateway_release_inputs` if the tx is dropped. Defaults to false.
 
       KV_MAP_SERIALIZABLE
     };
@@ -2648,6 +2649,7 @@ sticky and consensus rejects an update that would clear it.)";
       std::string tx_blob;      // Hex of the unsigned tx, for inspection.
       std::string hash_to_sign; // 64-char hex digest the CURRENT owner key must sign.
       uint64_t    fee;          // Network fee in atomic units, paid by this wallet.
+      std::vector<std::string> key_images; // Key images of the coins the tx spends (frozen when reserve_inputs is set).
 
       KV_MAP_SERIALIZABLE
     };
@@ -2677,6 +2679,32 @@ signing session) and merely injected here.)";
     struct response
     {
       std::string tx_hash; // Publicly searchable transaction hash.
+
+      KV_MAP_SERIALIZABLE
+    };
+  };
+
+  BELDEX_RPC_DOC_INTROSPECT
+  // Unfreeze coins a gateway descriptor update reserved (HF22).
+  struct GATEWAY_RELEASE_INPUTS : RESTRICTED
+  {
+    static constexpr auto names() { return NAMES("gateway_release_inputs"); }
+
+    static constexpr const char *description =
+R"(Unfreeze coins that `gateway_update_descriptor` reserved with `reserve_inputs`, once the
+update they paid for is dropped and will never be sent. A key image this wallet does not
+hold, or a coin already spent, is skipped.)";
+
+    struct request
+    {
+      std::vector<std::string> key_images; // 64-char hex key images, as gateway_update_descriptor returned them.
+
+      KV_MAP_SERIALIZABLE
+    };
+
+    struct response
+    {
+      uint32_t released; // How many coins were unfrozen.
 
       KV_MAP_SERIALIZABLE
     };
@@ -3078,6 +3106,7 @@ This command is only required if the open wallet is one of the owners of a BNS r
     GATEWAY_REGISTER_ADDRESS,
     GATEWAY_UPDATE_DESCRIPTOR,
     GATEWAY_SUBMIT_DESCRIPTOR_UPDATE,
+    GATEWAY_RELEASE_INPUTS,
     BNS_UPDATE_MAPPING,
     BNS_RENEW_MAPPING,
     BNS_MAKE_UPDATE_SIGNATURE,
