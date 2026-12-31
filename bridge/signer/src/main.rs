@@ -4703,6 +4703,31 @@ where
         &std::env::var("BRIDGE_SIGNER_RELEASE_GATEWAY").unwrap_or_else(|_| gateway_id.to_string()),
     );
     let status = StatusBoard::start(if standby_role { "serve-standby" } else { "serve" });
+    // Tell this node's daemon every minute that its signer runs, and which version, from the
+    // start (also while waiting for shares): a bridge seat's daemon sends no uptime proof
+    // without a recent ping. A refusal (an outdated signer, another node's key) shows on /health.
+    {
+        let daemon = beldex_bridge_signer::omq_client::OmqCommitteeClient::new(cfg.oxenmq_endpoint.clone());
+        let node = cfg.self_mn_pubkey;
+        let board = status.clone();
+        let [major, minor, patch] = beldex_bridge_signer::omq_client::signer_version();
+        status.set("signer_version", format!("{major}.{minor}.{patch}"));
+        std::thread::spawn(move || {
+            let mut last: Option<Result<(), String>> = None;
+            loop {
+                let r = daemon.bridge_signer_ping(&node);
+                if last.as_ref() != Some(&r) {
+                    match &r {
+                        Ok(()) => println!("  daemon ping: accepted (signer {major}.{minor}.{patch})"),
+                        Err(e) => eprintln!("  daemon ping refused: {e}"),
+                    }
+                }
+                board.problem("daemon_ping", r.clone().err());
+                last = Some(r);
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            }
+        });
+    }
     if !standby_role {
         if let Some(m) = install_successor(&key_probe, &share_dir)? {
             println!("{m}");

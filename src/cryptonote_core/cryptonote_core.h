@@ -987,6 +987,8 @@ namespace cryptonote
 
      /// Time point at which the storage server and belnet last pinged us
      std::atomic<time_t> m_last_storage_server_ping, m_last_belnet_ping;
+     /// Time point at which the bridge signer last pinged us (bridge seats only run one)
+     std::atomic<time_t> m_last_bridge_signer_ping{0};
      std::atomic<uint16_t> m_storage_https_port{0}, m_storage_omq_port{0};
 
      uint32_t mn_public_ip() const { return m_mn_public_ip; }
@@ -1132,6 +1134,8 @@ namespace cryptonote
      /// Master Node's storage server and belnet version
      std::array<uint16_t, 3> ss_version;
      std::array<uint16_t, 3> belnet_version;
+     /// The bridge signer's version, from its last ping
+     std::array<uint16_t, 3> bridge_signer_version{0};
 
  private:
 

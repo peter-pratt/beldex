@@ -581,6 +581,8 @@ namespace cryptonote::rpc {
   /// - `last_storage_server_ping` -- Last ping time of the storage server (0 if never or not running
   ///   as a master node)
   /// - `last_belnet_ping` -- Last ping time of belnet (0 if never or not running as a master node)
+  /// - `last_bridge_signer_ping` -- Last ping time of the bridge signer (0 if never or not running
+  ///   as a master node; only bridge seats run one)
   /// - `free_space` -- Available disk space on the node.
   /// - `bootstrap_daemon_address` -- Bootstrap node to give immediate usability to wallets while
   ///   syncing by proxying RPC to it. (Note: the replies may be untrustworthy).
@@ -2298,6 +2300,34 @@ namespace cryptonote::rpc {
 
   };
 
+  /// Dev-RPC: master_node/bridge_signer_ping
+  ///
+  /// Endpoint to receive an uptime ping from this node's bridge signer. Only bridge seats run a
+  /// signer. The signer calls it every minute over the local OMQ socket (admin.bridge_signer_ping).
+  ///
+  /// Inputs:
+  ///
+  /// - `version` -- Bridge signer version
+  /// - `master_node_pubkey` -- The master node pubkey the signer is set up for; it must be this
+  ///   node's.
+  /// - `error` -- If given and non-empty then this is an error message telling beldexd to *not*
+  ///   take the ping, and to report this error in the logs instead.
+  ///
+  /// Output:
+  ///
+  /// - `status` -- generic RPC error code; "OK" means the request was successful.
+  struct BRIDGE_SIGNER_PING : RPC_COMMAND
+  {
+    static constexpr auto names() { return NAMES("bridge_signer_ping"); }
+
+    struct request_parameters
+    {
+      std::array<uint16_t, 3> version;
+      std::string master_node_pubkey;
+      std::string error;
+    } request;
+  };
+
   /// RPC: master_node/get_staking_requirement
   ///
   /// Get the required amount of BDX to become a Master Node at the queried height.
@@ -3329,6 +3359,7 @@ namespace cryptonote::rpc {
     IN_PEERS,
     IS_KEY_IMAGE_SPENT,
     BELNET_PING,
+    BRIDGE_SIGNER_PING,
     MINING_STATUS,
     BNS_OWNERS_TO_NAMES,
     BNS_NAMES_TO_OWNERS,

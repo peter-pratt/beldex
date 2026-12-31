@@ -167,6 +167,7 @@ namespace cryptonote::rpc {
     void invoke(GET_OUTPUT_DISTRIBUTION& get_output_distribution, rpc_context);
     void invoke(POP_BLOCKS& pop_blocks, rpc_context context);
     void invoke(BELNET_PING& lokinet_ping, rpc_context context);
+    void invoke(BRIDGE_SIGNER_PING& bridge_signer_ping, rpc_context context);
     void invoke(STORAGE_SERVER_PING& storage_server_ping, rpc_context context);
     void invoke(PRUNE_BLOCKCHAIN& prune_blockchain, rpc_context context);
     void invoke(TEST_TRIGGER_P2P_RESYNC& test_trigger_p2p_resync, rpc_context context);

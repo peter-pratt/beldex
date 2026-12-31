@@ -554,6 +554,11 @@ namespace cryptonote
         s += time_ago_str(now, m_last_storage_server_ping);
         s += ", belnet: ";
         s += time_ago_str(now, m_last_belnet_ping);
+        if (m_last_bridge_signer_ping)
+        {
+          s += ", bridge signer: ";
+          s += time_ago_str(now, m_last_bridge_signer_ping);
+        }
       }
     }
     return s;

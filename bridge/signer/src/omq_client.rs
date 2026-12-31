@@ -104,6 +104,16 @@ impl OmqCommitteeClient {
             .ok_or_else(|| CommitteeError::Transport(format!("get_master_keys reply has no master_node_pubkey: {json}")))
     }
 
+    /// Tell this node's daemon that its signer is running, and its version
+    /// (`admin.bridge_signer_ping`: the local socket has admin access). A bridge seat's daemon
+    /// sends no uptime proof without a recent ping. `master_node_pubkey` is the node this signer
+    /// is set up for; the daemon refuses a ping naming another. `Err` carries the daemon's
+    /// reason (an outdated signer, another node's key) or the transport error.
+    pub fn bridge_signer_ping(&self, master_node_pubkey: &[u8; 32]) -> Result<(), String> {
+        let reply = self.submit(b"admin.bridge_signer_ping", b"bridgesig-ping", &signer_ping_json(master_node_pubkey))?;
+        signer_ping_accepted(&reply)
+    }
+
     /// One request/reply exchange: `command`, a correlation tag, and the data parts.
     fn request(&self, command: &[u8], data: &[&[u8]]) -> Result<String, CommitteeError> {
         let tx = |e: String| CommitteeError::Transport(e);
@@ -294,6 +304,30 @@ impl OmqCommitteeClient {
     }
 }
 
+/// This signer's release version, `[major, minor, patch]` from Cargo.toml: what its pings
+/// report, and what consensus compares with the minimum a hard fork sets.
+pub fn signer_version() -> [u16; 3] {
+    let n = |s: &str| s.parse().unwrap_or(0);
+    [n(env!("CARGO_PKG_VERSION_MAJOR")), n(env!("CARGO_PKG_VERSION_MINOR")), n(env!("CARGO_PKG_VERSION_PATCH"))]
+}
+
+/// The `bridge_signer_ping` request body.
+fn signer_ping_json(master_node_pubkey: &[u8; 32]) -> String {
+    let [major, minor, patch] = signer_version();
+    let key: String = master_node_pubkey.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{{\"version\":[{major},{minor},{patch}],\"master_node_pubkey\":\"{key}\"}}")
+}
+
+/// Whether the daemon took the ping: its reply's `status` is `OK`, or else says why not.
+fn signer_ping_accepted(reply: &str) -> Result<(), String> {
+    let status = reply.split("\"status\":").nth(1).and_then(|s| s.split('"').nth(1));
+    match status {
+        Some("OK") => Ok(()),
+        Some(why) => Err(why.to_string()),
+        None => Err(format!("unexpected reply: {reply}")),
+    }
+}
+
 pub fn mint_publish_message(genesis: &[u8; 32], payload: &str) -> Vec<u8> {
     let mut buf = Vec::with_capacity(BRIDGE_MINT_PUBLISH_DOMAIN.len() + 32 + payload.len());
     buf.extend_from_slice(BRIDGE_MINT_PUBLISH_DOMAIN);
@@ -403,6 +437,49 @@ mod tests {
         assert_eq!(msg.len(), 22 + 32 + 15);
         // Genesis-bound: a different chain yields a different message (no cross-net replay).
         assert_ne!(msg, mint_publish_message(&[0xcd; 32], r#"{"kind":"mint"}"#));
+    }
+
+    /// The ping names this build's version (Cargo.toml) and the node the signer is set up for,
+    /// in the shape the daemon's `bridge_signer_ping` parses.
+    #[test]
+    fn a_signer_ping_carries_this_builds_version_and_its_node() {
+        let [major, minor, patch] = signer_version();
+        assert_eq!(format!("{major}.{minor}.{patch}"), env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            signer_ping_json(&[0xab; 32]),
+            format!("{{\"version\":[{major},{minor},{patch}],\"master_node_pubkey\":\"{}\"}}", "ab".repeat(32))
+        );
+    }
+
+    /// Only a reply whose status is OK counts as taken; any other status is the daemon's
+    /// reason, passed on, so an outdated signer or a wrong node key is reported, not ignored.
+    #[test]
+    fn a_signer_ping_counts_only_when_the_daemon_says_ok() {
+        assert_eq!(signer_ping_accepted(r#"{"status":"OK"}"#), Ok(()));
+        assert_eq!(
+            signer_ping_accepted(r#"{"status":"Outdated Bridge signer. Current: 0.1.0, Required: 1.0.0"}"#),
+            Err("Outdated Bridge signer. Current: 0.1.0, Required: 1.0.0".to_string())
+        );
+        assert!(signer_ping_accepted("garbage").is_err());
+    }
+
+    // Against a live beldexd, as `fetches_live_committee` below: this node's own key is accepted,
+    // another node's is refused.
+    #[test]
+    #[ignore = "requires a running beldexd (master node)"]
+    fn a_live_daemon_takes_a_ping_for_its_own_node_only() {
+        let endpoint = std::env::var("BRIDGE_SIGNER_OXENMQ_ENDPOINT")
+            .expect("set BRIDGE_SIGNER_OXENMQ_ENDPOINT to a beldexd OMQ socket");
+        let client = OmqCommitteeClient::new(endpoint);
+        let me = client.fetch_master_node_pubkey().expect("master node key");
+        let mut key = [0u8; 32];
+        for (i, b) in key.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&me[2 * i..2 * i + 2], 16).unwrap();
+        }
+        assert_eq!(client.bridge_signer_ping(&key), Ok(()));
+        key[0] ^= 1;
+        let refused = client.bridge_signer_ping(&key).expect_err("another node's key");
+        assert!(refused.contains("pubkey"), "{refused}");
     }
 
     // Integration test against a live beldexd. Ignored by default (needs a running

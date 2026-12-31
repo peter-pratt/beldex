@@ -38,6 +38,7 @@ namespace cryptonote::rpc {
   void parse_request(IN_PEERS& in_peers, rpc_input in);
   void parse_request(IS_KEY_IMAGE_SPENT& spent, rpc_input in);
   void parse_request(BELNET_PING& belnet_ping, rpc_input in);
+  void parse_request(BRIDGE_SIGNER_PING& bridge_signer_ping, rpc_input in);
   void parse_request(BNS_OWNERS_TO_NAMES& owners_to_names, rpc_input in);
   void parse_request(BNS_NAMES_TO_OWNERS& names_to_owners, rpc_input in);
   void parse_request(BNS_RESOLVE& resolve, rpc_input in);

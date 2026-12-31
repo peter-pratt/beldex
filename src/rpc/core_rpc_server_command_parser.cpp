@@ -271,6 +271,13 @@ namespace cryptonote::rpc {
         "version", required{belnet_ping.request.version});
   }
 
+  void parse_request(BRIDGE_SIGNER_PING& bridge_signer_ping, rpc_input in){
+    get_values(in,
+        "error", bridge_signer_ping.request.error,
+        "master_node_pubkey", bridge_signer_ping.request.master_node_pubkey,
+        "version", required{bridge_signer_ping.request.version});
+  }
+
   void parse_request(STORAGE_SERVER_PING& storage_server_ping, rpc_input in){
     get_values(in,
         "error",          storage_server_ping.request.error,

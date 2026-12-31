@@ -225,6 +225,8 @@ namespace master_nodes {
 
   inline constexpr std::array<uint16_t, 3> MIN_STORAGE_SERVER_VERSION{{2, 4, 0}};
   inline constexpr std::array<uint16_t, 3> MIN_BELNET_VERSION{{0, 9, 8}};
+  // The oldest bridge signer this daemon takes a ping from (only bridge seats run one).
+  inline constexpr std::array<uint16_t, 3> MIN_BRIDGE_SIGNER_VERSION{{1, 0, 0}};
 
   // The minimum accepted version number, broadcasted by Master Nodes via uptime proofs for each hardfork
  struct proof_version

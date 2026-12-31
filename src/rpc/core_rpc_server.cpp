@@ -360,6 +360,7 @@ namespace cryptonote::rpc {
       if (mn) {
         info.response["last_storage_server_ping"] = m_core.m_last_storage_server_ping.load();
         info.response["last_belnet_ping"] = m_core.m_last_belnet_ping.load();
+        info.response["last_bridge_signer_ping"] = m_core.m_last_bridge_signer_ping.load();
       }
       info.response["free_space"] = m_core.get_free_space();
 
@@ -3346,7 +3347,8 @@ namespace cryptonote::rpc {
     // Handles a ping.  Returns true if the ping was significant (i.e. first ping after startup, or
     // after the ping had expired).  `Success` is a callback that is invoked with a single boolean
     // argument: true if this ping should trigger an immediate proof send (i.e. first ping after
-    // startup or after a ping expiry), false for an ordinary ping.
+    // startup or after a ping expiry), false for an ordinary ping. `expected_pubkey` is the key the
+    // pinger must name; empty means this node's Ed25519 key.
     template <typename Success>
     std::string handle_ping(
             core& core,
@@ -3357,9 +3359,11 @@ namespace cryptonote::rpc {
             std::string_view name,
             std::atomic<std::time_t>& update,
             std::chrono::seconds lifetime,
-            Success success)
+            Success success,
+            std::string_view expected_pubkey = {})
     {
-      std::string our_pubkey_ed25519 = tools::type_to_hex(core.get_master_keys().pub_ed25519);
+      std::string our_pubkey_ed25519 = expected_pubkey.empty()
+          ? tools::type_to_hex(core.get_master_keys().pub_ed25519) : std::string{expected_pubkey};
       std::string status{};
       if (!error.empty()) {
         status = fmt::format("Error: {}", error);
@@ -3414,6 +3418,18 @@ namespace cryptonote::rpc {
       belnet_ping.request.error,
         "Belnet", m_core.m_last_belnet_ping, m_core.get_net_config().UPTIME_PROOF_FREQUENCY,
         [this](bool significant) { if (significant) m_core.reset_proof_interval(); });
+  }
+  //------------------------------------------------------------------------------------------------------------------------------
+  void core_rpc_server::invoke(BRIDGE_SIGNER_PING& bridge_signer_ping, rpc_context context)
+  {
+    m_core.bridge_signer_version = bridge_signer_ping.request.version;
+    bridge_signer_ping.response["status"] = handle_ping(m_core,
+      bridge_signer_ping.request.version, master_nodes::MIN_BRIDGE_SIGNER_VERSION,
+      bridge_signer_ping.request.master_node_pubkey,
+      bridge_signer_ping.request.error,
+      "Bridge signer", m_core.m_last_bridge_signer_ping, m_core.get_net_config().UPTIME_PROOF_FREQUENCY,
+      [this](bool significant) { if (significant) m_core.reset_proof_interval(); },
+      tools::type_to_hex(m_core.get_master_keys().pub));
   }
   //------------------------------------------------------------------------------------------------------------------------------
   void core_rpc_server::invoke(GET_STAKING_REQUIREMENT& get_staking_requirement, rpc_context context)

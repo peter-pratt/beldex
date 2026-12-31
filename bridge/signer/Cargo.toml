@@ -1,6 +1,6 @@
 [package]
 name = "beldex-bridge-signer"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Beldex Sovereign Bridge threshold signer (Phase C) — dual-scheme (CGGMP21/secp256k1 + FROST/ed25519) over one masternode committee"
