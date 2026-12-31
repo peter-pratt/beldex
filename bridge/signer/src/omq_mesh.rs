@@ -34,6 +34,14 @@
 //! Set a [`MeshAuth`] via [`OmqPeerTransport::with_auth`] to enable it; the
 //! plain path (no auth) remains only for the curve-less plumbing test.
 //!
+//! **Protocol version.** Every frame starts with the sender's
+//! [`PROTOCOL_VERSION`](crate::wire::PROTOCOL_VERSION) (u16 LE), outside the signed bytes, so
+//! consensus and slashing evidence see the same frames as before. A frame of another version is
+//! dropped before it is read, so old and new signers never mix in a round; each finds the other
+//! silent, and the session timeouts leave it out. The version is recorded against the peer whose
+//! CURVE connection carried the frame (the ZAP handler names it), never against the frame's own
+//! `from`, so a peer cannot make another member's frames count as another version.
+//!
 //! Built under `--features omq-mesh` (needs libzmq).
 
 use crate::wire::{MeshError, SessionTransport, WireMsg};
@@ -94,12 +102,23 @@ impl Drop for ZapHandler {
 fn zap_reply(req: &[Vec<u8>], allowed: &BTreeSet<[u8; 32]>) -> Vec<Vec<u8>> {
     // [version, request_id, domain, address, identity, mechanism, credentials...]
     let request_id = req.get(1).cloned().unwrap_or_default();
+    let key = req.get(6).and_then(|k| <[u8; 32]>::try_from(k.as_slice()).ok());
     let admitted = req.first().map(Vec::as_slice) == Some(b"1.0")
         && req.get(5).map(Vec::as_slice) == Some(b"CURVE")
-        && req.get(6).and_then(|k| <[u8; 32]>::try_from(k.as_slice()).ok()).is_some_and(|k| allowed.contains(&k));
+        && key.is_some_and(|k| allowed.contains(&k));
     let (code, text): (&[u8], &[u8]) = if admitted { (b"200", b"OK") } else { (b"400", b"not a committee peer") };
-    vec![b"1.0".to_vec(), request_id, code.to_vec(), text.to_vec(), Vec::new(), Vec::new()]
+    // The user id: the client's key, which libzmq puts on every frame its connection carries
+    // ("User-Id"), so a frame is known to come from that peer.
+    let user_id = if admitted { key.map(|k| hex32(&k).into_bytes()).unwrap_or_default() } else { Vec::new() };
+    vec![b"1.0".to_vec(), request_id, code.to_vec(), text.to_vec(), user_id, Vec::new()]
 }
+
+fn hex32(k: &[u8; 32]) -> String {
+    k.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Bytes of the protocol version at the start of every frame.
+const VERSION_LEN: usize = 2;
 
 /// A peer's address book entry, as read from `beldexd`'s masternode list /
 /// `bridge_get_seats`.
@@ -236,6 +255,13 @@ pub struct OmqPeerTransport {
     /// Message-authentication context (S4). `None` only on the curve-less
     /// plumbing test path; **production must set it** via [`Self::with_auth`].
     auth: Option<MeshAuth>,
+    /// The protocol version this node sends and reads ([`crate::wire::PROTOCOL_VERSION`]).
+    version: u16,
+    /// Committee index by CURVE key (hex, as the ZAP handler names it), to tell which peer
+    /// sent a frame.
+    peer_by_key: BTreeMap<String, u16>,
+    /// Peers whose last frame came on another protocol version, and that version.
+    other_versions: BTreeMap<u16, u16>,
 }
 
 impl OmqPeerTransport {
@@ -303,7 +329,44 @@ impl OmqPeerTransport {
             peers.insert(p.index, redial.dial(&ctx, p)?);
         }
 
-        Ok(OmqPeerTransport { _zap: zap, _ctx: ctx, listener, peers, redial, auth: None })
+        Ok(OmqPeerTransport {
+            _zap: zap,
+            _ctx: ctx,
+            listener,
+            peers,
+            redial,
+            auth: None,
+            version: crate::wire::PROTOCOL_VERSION,
+            peer_by_key: cfg.peers.iter().map(|p| (hex32(&p.curve_pubkey), p.index)).collect(),
+            other_versions: BTreeMap::new(),
+        })
+    }
+
+    /// Peers whose frames come on another protocol version (a rolling upgrade under way), by
+    /// committee index, with that version. Their frames are dropped until both run the same.
+    pub fn other_versions(&self) -> &BTreeMap<u16, u16> {
+        &self.other_versions
+    }
+
+    /// Record the protocol version a peer's connection speaks, and say when it changes.
+    fn note_version(&mut self, peer: Option<u16>, version: u16) {
+        let Some(peer) = peer else { return };
+        if version == self.version {
+            if let Some(was) = self.other_versions.remove(&peer) {
+                eprintln!("  mesh: member {peer} now speaks protocol {version} (was {was}): its frames are read again");
+            }
+        } else if self.other_versions.insert(peer, version) != Some(version) {
+            eprintln!(
+                "  mesh: member {peer} speaks protocol {version}, this signer {}: its frames are dropped until both run the same",
+                self.version
+            );
+        }
+    }
+
+    /// Test builds: speak another protocol version, as an older or newer build would.
+    #[cfg(test)]
+    fn set_version(&mut self, version: u16) {
+        self.version = version;
     }
 
     /// Hand one frame to peer `idx`. A full queue means the connection has not taken anything
@@ -334,13 +397,18 @@ impl OmqPeerTransport {
 
     /// Serialize a message for the wire: signed frame (`canonical ‖ sig`) when
     /// authentication is enabled, plain `encode()` otherwise (test path only).
+    /// Either way it goes after this node's protocol version.
     fn frame_out(&self, msg: &WireMsg) -> Result<Vec<u8>, MeshError> {
-        match &self.auth {
+        let body = match &self.auth {
             // v1 or v2 as this mesh's wire context says (see `MeshAuth::with_wire`).
             Some(a) => crate::wire_auth::sign_wire_ctx(a.signer.as_ref(), a.book.wire(), msg)
-                .map_err(|e| MeshError::Io(format!("sign: {e}"))),
-            None => Ok(msg.encode()),
-        }
+                .map_err(|e| MeshError::Io(format!("sign: {e}")))?,
+            None => msg.encode(),
+        };
+        let mut out = Vec::with_capacity(VERSION_LEN + body.len());
+        out.extend_from_slice(&self.version.to_le_bytes());
+        out.extend_from_slice(&body);
+        Ok(out)
     }
 
     /// Decode-and-authenticate an inbound frame. With auth enabled, a frame that
@@ -452,13 +520,27 @@ impl SessionTransport for OmqPeerTransport {
     }
 
     fn poll_signed(&mut self) -> Result<Option<(WireMsg, Option<crate::wire_auth::SignedFrame>)>, MeshError> {
-        match self.listener.recv_bytes(zmq::DONTWAIT) {
+        loop {
+            let mut frame = match self.listener.recv_msg(zmq::DONTWAIT) {
+                Ok(f) => f,
+                Err(zmq::Error::EAGAIN) => return Ok(None), // nothing ready
+                Err(e) => return Err(MeshError::Io(format!("recv: {e}"))),
+            };
+            // The peer whose connection carried it (CURVE only: the ZAP handler names it).
+            let peer = frame.gets("User-Id").and_then(|k| self.peer_by_key.get(k).copied());
+            let Some(version) = frame.get(..VERSION_LEN).map(|v| u16::from_le_bytes([v[0], v[1]])) else {
+                continue;
+            };
+            self.note_version(peer, version);
+            // Another version's frame is not read at all, so it never counts against its sender;
+            // the next frame is tried, so it does not hold up the ones behind it either.
+            if version != self.version {
+                continue;
+            }
             // Authenticate before delivering (S4): a frame with a forged `from`,
             // a tampered body, or an unknown sender surfaces as MeshError::Auth
             // and the caller drops it — it never reaches a session.
-            Ok(bytes) => self.frame_in(&bytes).map(Some),
-            Err(zmq::Error::EAGAIN) => Ok(None), // nothing ready
-            Err(e) => Err(MeshError::Io(format!("recv: {e}"))),
+            return self.frame_in(&frame[VERSION_LEN..]).map(Some);
         }
     }
 }
@@ -715,6 +797,48 @@ mod tests {
             }
         }
         assert!(got_small, "ordinary frames still arrive");
+    }
+
+    /// A rolling upgrade: B runs a newer protocol. A drops B's frames unread, names B (by the
+    /// connection that carried them) as on the other version, and still reads C's. B's frame
+    /// claiming to be C does not put C on B's version. Once B speaks A's version again, A
+    /// reads it and no peer is listed.
+    #[test]
+    #[ignore = "binds real ZMQ sockets on localhost; needs libzmq+libsodium"]
+    fn a_peer_on_another_protocol_version_is_dropped_and_named() {
+        if zmq::CurveKeyPair::new().is_err() {
+            eprintln!("SKIP: linked libzmq has no CURVE support");
+            return;
+        }
+        let (a, b, c) = (zmq::CurveKeyPair::new().unwrap(), zmq::CurveKeyPair::new().unwrap(), zmq::CurveKeyPair::new().unwrap());
+        let ep = |p: u16| format!("tcp://127.0.0.1:{p}");
+        let peer = |index: u16, port: u16, k: &zmq::CurveKeyPair| PeerAddr {
+            index,
+            endpoint: ep(port),
+            curve_pubkey: k.public_key,
+            signer_ed25519: [0; 32],
+        };
+        let mut ta = curve_node(0, 55860, &a, vec![peer(1, 55861, &b), peer(2, 55862, &c)]);
+        let mut tb = curve_node(1, 55861, &b, vec![peer(0, 55860, &a)]);
+        let mut tc = curve_node(2, 55862, &c, vec![peer(0, 55860, &a)]);
+        let newer = crate::wire::PROTOCOL_VERSION + 1;
+        tb.set_version(newer);
+        std::thread::sleep(std::time::Duration::from_millis(400));
+
+        tb.broadcast(&wire(1, SessionMsg::Ack)).unwrap();
+        tb.broadcast(&wire(2, SessionMsg::Ack)).unwrap();
+        tc.broadcast(&wire(2, SessionMsg::Nack(NackReason::PayloadMismatch))).unwrap();
+        let mut got = Vec::new();
+        while let Some(m) = poll_until(&mut ta) {
+            got.push(m);
+        }
+        assert_eq!(got, vec![wire(2, SessionMsg::Nack(NackReason::PayloadMismatch))], "only C's frame is read");
+        assert_eq!(ta.other_versions(), &BTreeMap::from([(1, newer)]), "B is named, C is not");
+
+        tb.set_version(crate::wire::PROTOCOL_VERSION);
+        tb.broadcast(&wire(1, SessionMsg::Ack)).unwrap();
+        assert_eq!(poll_until(&mut ta), Some(wire(1, SessionMsg::Ack)), "B on A's version is read again");
+        assert!(ta.other_versions().is_empty());
     }
 
     // Curve-authenticated — the production path. Skips (does not fail) if the

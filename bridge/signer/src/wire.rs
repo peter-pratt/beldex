@@ -119,6 +119,13 @@ pub enum WireError {
     NotCanonical,
 }
 
+/// The signer protocol this build speaks on the mesh. Every frame starts with it, and a frame
+/// of another version is dropped before it is read (see `omq_mesh`). Raise it when old and new
+/// signers can no longer finish a round together: a change to the message layout, to what a
+/// round carries, or a signing-library upgrade. A fix that leaves the messages alone keeps it,
+/// so seats can take it one at a time.
+pub const PROTOCOL_VERSION: u16 = 1;
+
 const HEADER_LEN: usize = 48;
 
 const T_PROPOSE: u8 = 0;

@@ -5929,6 +5929,15 @@ where
             .filter_map(|(&m, &n)| coord.committee.members.get(usize::from(m)).map(|k| (hex(k), n.into())))
             .collect();
         status.set("signers_dropped_not_ready", dropped);
+        // Members on another signer protocol (a rolling upgrade under way), by master node key:
+        // their frames are dropped until both run the same version.
+        status.set("protocol_version", beldex_bridge_signer::wire::PROTOCOL_VERSION);
+        let other: serde_json::Map<String, serde_json::Value> = net
+            .other_versions()
+            .iter()
+            .filter_map(|(&m, &v)| coord.committee.members.get(usize::from(m)).map(|k| (hex(k), v.into())))
+            .collect();
+        status.set("peers_on_other_version", other);
         // Re-read the committee about once a minute. A transport error is not a change —
         // only a view that parses and differs counts, or a blip would stall the node.
         if !committee_changed && ticks % 12 == 0 {
