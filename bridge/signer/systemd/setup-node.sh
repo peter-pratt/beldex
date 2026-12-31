@@ -152,7 +152,7 @@ cmd_node() {
   printf '%s\n' "BRIDGE_SIGNER_ROLE=standby" "BRIDGE_SIGNER_SHARE_DIR=$base/shares-standby" \
     "BRIDGE_SIGNER_PROMOTE_TO=$base/shares" "BRIDGE_SIGNER_MESH_PORT_BASE=8000" \
     "BRIDGE_SIGNER_STATUS_LISTEN=127.0.0.1:9102" "BRIDGE_SIGNER_OUTAGE_WINDOW_SECS=3600" \
-    "BRIDGE_SIGNER_DKG_TIMEOUT_SECS=300" "BRIDGE_SIGNER_PROBE_EVERY_SECS=" \
+    "BRIDGE_SIGNER_DKG_TIMEOUT_SECS=600" "BRIDGE_SIGNER_PROBE_EVERY_SECS=" \
     "BRIDGE_SIGNER_PROBE_WALLET_RPC=http://127.0.0.1:19092/json_rpc" \
     "BRIDGE_SIGNER_PROBE_WALLET_LOGIN_FILE=$ETC/bridge-fee-wallet-$seat.login" \
     "BRIDGE_SIGNER_PROBE_CHAIN_ID=" "BRIDGE_SIGNER_PROBE_EVM_ADDRESS=" > "$tmp"
@@ -176,6 +176,7 @@ cmd_node() {
 Next, for seat $seat:
   1. Fill in $env (every <...>), and for testnet set
      BRIDGE_SIGNER_BRIDGE_EPOCH_BLOCKS=360 and BRIDGE_SIGNER_COMMITTEE_THRESHOLD=6.
+     On testnet, also set BRIDGE_SIGNER_DKG_TIMEOUT_SECS=300 in $standby (600 is for mainnet).
      On testnet, also turn on probe deposits in $standby: BRIDGE_SIGNER_PROBE_EVERY_SECS=3600,
      BRIDGE_SIGNER_PROBE_CHAIN_ID=97 and BRIDGE_SIGNER_PROBE_EVM_ADDRESS (the team's probe address).
   2. Start the seat's fee wallet (beldex-wallet-rpc --rpc-login user:password --rpc-bind-ip 127.0.0.1),
