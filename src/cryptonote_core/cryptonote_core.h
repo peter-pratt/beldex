@@ -924,6 +924,9 @@ namespace cryptonote
       */
      bool submit_uptime_proof();
 
+     /// Whether this master node has a bridge seat that runs a bridge signer
+     bool runs_bridge_signer() const;
+
      /** Called to signal that a significant master node application ping has arrived (either the
       * first, or the first after a long time).  This triggers a check and attempt to send an uptime
       * proof soon (i.e. at the next idle loop).

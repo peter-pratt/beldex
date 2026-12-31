@@ -23,6 +23,7 @@
 #include "cryptonote_config.h"
 #include "crypto/crypto.h"
 #include "serialization/binary_utils.h"
+#include <oxenc/bt_serialize.h>
 
 using namespace cryptonote;
 
@@ -327,4 +328,80 @@ TEST(BridgeRegistration, missing_pins_refuse_a_pinned_network)
   EXPECT_FALSE(bridge_gateway_pin_well_formed(std::string(64, 'A')));
   EXPECT_FALSE(bridge_gateway_pin_well_formed(std::string(63, 'a')));
   EXPECT_FALSE(bridge_gateway_pin_well_formed("0x" + std::string(62, 'a')));
+}
+
+// --- G2-13: only a bridge seat's uptime proof needs a bridge signer -----------------------
+TEST(BridgeRegistration, only_a_bridge_seat_runs_a_signer)
+{
+  master_nodes::master_node_info::bridge_seat_info bs{};
+  EXPECT_FALSE(bs.runs_signer()) << "a master node without a bridge seat runs no signer";
+
+  bs.registered = true;
+  EXPECT_TRUE(bs.runs_signer()) << "waiting in the queue: it must be ready when it is seated";
+  bs.seated = true;
+  EXPECT_TRUE(bs.runs_signer()) << "seated";
+  bs.requested_unbond_height = 2000;
+  EXPECT_TRUE(bs.runs_signer()) << "leaving, but still holds a share of the live key";
+  bs.seated = false;
+  EXPECT_FALSE(bs.runs_signer()) << "left, its key retired: only the bond is still locked";
+}
+
+TEST(BridgeRegistration, signer_version_is_required_only_of_bridge_seats)
+{
+  using master_nodes::bridge_signer_proof_ok;
+  using master_nodes::min_bridge_signer_version;
+  const std::pair<hf, uint8_t> hf22{hf::hf22_gateway_addresses, 0}, hf23{hf::hf23_bridge, 0};
+  const std::array<uint16_t, 3> none{}, old_signer{0, 9, 9}, v1{1, 0, 0}, newer{1, 2, 0};
+
+  EXPECT_EQ(min_bridge_signer_version(hf22), none) << "no signer before the bridge fork";
+  EXPECT_EQ(min_bridge_signer_version(hf23), v1);
+
+  for (auto n : {network_type::MAINNET, network_type::TESTNET})
+  {
+    // A node without a bridge seat is never held to it, whatever it sends.
+    EXPECT_TRUE(bridge_signer_proof_ok(n, hf23, false, none));
+    EXPECT_TRUE(bridge_signer_proof_ok(n, hf23, false, old_signer));
+    // A bridge seat needs a signer at least as new as the fork's minimum.
+    EXPECT_FALSE(bridge_signer_proof_ok(n, hf23, true, none)) << "a seat with no signer running";
+    EXPECT_FALSE(bridge_signer_proof_ok(n, hf23, true, old_signer)) << "a seat with an old signer";
+    EXPECT_TRUE(bridge_signer_proof_ok(n, hf23, true, v1));
+    EXPECT_TRUE(bridge_signer_proof_ok(n, hf23, true, newer));
+    // Before the fork nothing is required.
+    EXPECT_TRUE(bridge_signer_proof_ok(n, hf22, true, none));
+  }
+  // A local devnet does not check it: its drills stop signers on purpose.
+  for (auto n : {network_type::DEVNET, network_type::FAKECHAIN})
+    EXPECT_TRUE(bridge_signer_proof_ok(n, hf23, true, none));
+}
+
+TEST(BridgeRegistration, signer_version_is_in_a_seats_proof_only)
+{
+  uptime_proof::Proof proof{};
+  proof.version = {7, 0, 0};
+  proof.timestamp = 1700000000;
+  proof.qnet_port = 1;
+  std::memset(proof.pubkey_ed25519.data, 7, sizeof(proof.pubkey_ed25519.data));
+  std::memcpy(proof.pubkey.data, proof.pubkey_ed25519.data, 32);
+
+  // A node without a seat: exactly the fields an older daemon signs and checks, so its
+  // proof's bytes and signature are unchanged.
+  const auto plain = proof.bt_encode_uptime_proof();
+  std::vector<std::string> keys;
+  for (const auto &kv : plain) keys.push_back(kv.first);
+  EXPECT_EQ(keys, (std::vector<std::string>{"ip", "lv", "pke", "q", "shp", "sop", "sv", "t", "v"}));
+  EXPECT_EQ(uptime_proof::Proof{oxenc::bt_serialize(plain)}, proof);
+
+  // A bridge seat: its signer's version is signed and survives the trip.
+  proof.bridge_signer_version = {1, 0, 0};
+  const auto seat = proof.bt_encode_uptime_proof();
+  ASSERT_EQ(seat.count("bv"), 1u);
+  const uptime_proof::Proof parsed{oxenc::bt_serialize(seat)};
+  EXPECT_EQ(parsed.bridge_signer_version, proof.bridge_signer_version);
+  EXPECT_EQ(parsed, proof);
+  EXPECT_NE(oxenc::bt_serialize(seat), oxenc::bt_serialize(plain)) << "so it is covered by the signature";
+
+  // A malformed version is refused, not read as zero.
+  auto bad = seat;
+  bad["bv"] = oxenc::bt_list{{1, 0}};
+  EXPECT_THROW(uptime_proof::Proof{oxenc::bt_serialize(bad)}, std::invalid_argument);
 }

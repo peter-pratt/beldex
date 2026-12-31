@@ -235,17 +235,40 @@ namespace master_nodes {
     std::array<uint16_t, 3> beldexd;
     std::array<uint16_t, 3> belnet;
     std::array<uint16_t, 3> storage_server;
+    // Only bridge seats run a bridge signer, so only their proofs are held to this (see
+    // bridge_signer_proof_ok). {0,0,0}: none required. A fork that needs no new signer keeps it.
+    std::array<uint16_t, 3> bridge_signer;
   };
 
   inline constexpr proof_version MIN_UPTIME_PROOF_VERSIONS[] = {
-    proof_version{{cryptonote::hf::hf20_bulletproof_plus,   0}, {7,0,0}, {0,9,8}, {2,4,0}},
-    proof_version{{cryptonote::hf::hf19_enhance_bns,        0}, {6,0,0}, {0,9,7}, {2,3,0}},
-    proof_version{{cryptonote::hf::hf18_bns,                0}, {5,0,0}, {0,9,7}, {2,3,0}},
-    proof_version{{cryptonote::hf::hf17_POS,                0}, {4,0,0}, {0,9,5}, {2,2,0}},
-    proof_version{{cryptonote::hf::hf16,                    0}, {4,0,0}, {0,9,5}, {2,2,0}},
-    proof_version{{cryptonote::hf::hf15_flash,              0}, {4,0,0}, {0,9,5}, {2,2,0}},
-    proof_version{{cryptonote::hf::hf13_checkpointing,      0}, {4,0,0}, {0,9,5}, {2,2,0}},
+    proof_version{{cryptonote::hf::hf23_bridge,             0}, {7,0,0}, {0,9,8}, {2,4,0}, {1,0,0}},
+    proof_version{{cryptonote::hf::hf20_bulletproof_plus,   0}, {7,0,0}, {0,9,8}, {2,4,0}, {0,0,0}},
+    proof_version{{cryptonote::hf::hf19_enhance_bns,        0}, {6,0,0}, {0,9,7}, {2,3,0}, {0,0,0}},
+    proof_version{{cryptonote::hf::hf18_bns,                0}, {5,0,0}, {0,9,7}, {2,3,0}, {0,0,0}},
+    proof_version{{cryptonote::hf::hf17_POS,                0}, {4,0,0}, {0,9,5}, {2,2,0}, {0,0,0}},
+    proof_version{{cryptonote::hf::hf16,                    0}, {4,0,0}, {0,9,5}, {2,2,0}, {0,0,0}},
+    proof_version{{cryptonote::hf::hf15_flash,              0}, {4,0,0}, {0,9,5}, {2,2,0}, {0,0,0}},
+    proof_version{{cryptonote::hf::hf13_checkpointing,      0}, {4,0,0}, {0,9,5}, {2,2,0}, {0,0,0}},
   };
+
+  // The oldest bridge signer a bridge seat's uptime proof may carry on a network at `vers`.
+  inline std::array<uint16_t, 3> min_bridge_signer_version(std::pair<cryptonote::hf, uint8_t> vers)
+  {
+    std::array<uint16_t, 3> required{};
+    for (const auto &min : MIN_UPTIME_PROOF_VERSIONS)
+      if (vers >= min.hardfork_revision && min.bridge_signer > required)
+        required = min.bridge_signer;
+    return required;
+  }
+
+  // Whether an uptime proof's bridge signer is acceptable. A node that runs no signer (no bridge
+  // seat, or one that has left) is never held to it. A local devnet does not check it, as it
+  // runs no storage server or belnet either, and its drills stop signers on purpose.
+  inline bool bridge_signer_proof_ok(cryptonote::network_type nettype, std::pair<cryptonote::hf, uint8_t> vers,
+                                     bool runs_signer, const std::array<uint16_t, 3> &signer_version)
+  {
+    return !runs_signer || cryptonote::is_local_bridge_net(nettype) || signer_version >= min_bridge_signer_version(vers);
+  }
 
   using swarm_id_t = uint64_t;
   inline constexpr swarm_id_t UNASSIGNED_SWARM_ID = UINT64_MAX;

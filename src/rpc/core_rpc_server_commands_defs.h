@@ -2091,6 +2091,9 @@ namespace cryptonote::rpc {
   ///     (as received in the last uptime proof).  Omitted if we have never received a proof.
   ///   - `storage_server_version` -- The major, minor, patch version of the Master Node's storage
   ///     server (as received in the last uptime proof).  Omitted if we have never received a proof.
+  ///   - `bridge_signer_version` -- The major, minor, patch version of the Master Node's bridge
+  ///     signer (as received in the last uptime proof); 0.0.0 for a node without a bridge seat.
+  ///     Omitted if we have never received a proof.
   ///   - `contributors` -- Array of contributors, contributing to this Master Node.  Each element is
   ///     a dict containing:
   ///     - `amount` -- The total amount of BDX staked by this contributor into

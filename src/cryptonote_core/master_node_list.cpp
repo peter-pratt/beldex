@@ -5219,10 +5219,10 @@ namespace master_nodes
     return result;
   }
 
-  uptime_proof::Proof master_node_list::generate_uptime_proof(uint32_t public_ip, uint16_t storage_https_port, uint16_t storage_omq_port, std::array<uint16_t, 3> ss_version, uint16_t quorumnet_port, std::array<uint16_t, 3> belnet_version) const
+  uptime_proof::Proof master_node_list::generate_uptime_proof(uint32_t public_ip, uint16_t storage_https_port, uint16_t storage_omq_port, std::array<uint16_t, 3> ss_version, uint16_t quorumnet_port, std::array<uint16_t, 3> belnet_version, std::array<uint16_t, 3> bridge_signer_version) const
   {
     const auto& keys = *m_master_node_keys;
-    return uptime_proof::Proof(public_ip, storage_https_port, storage_omq_port, ss_version, quorumnet_port, belnet_version, keys);
+    return uptime_proof::Proof(public_ip, storage_https_port, storage_omq_port, ss_version, quorumnet_port, belnet_version, bridge_signer_version, keys);
   }
 
 #ifdef __cpp_lib_erase_if // # (C++20)
@@ -5498,6 +5498,12 @@ namespace master_nodes
     auto it = m_state.master_nodes_infos.find(proof->pubkey);
     if (it == m_state.master_nodes_infos.end())
       REJECT_PROOF("no such master node is currently registered");
+
+    // A bridge seat runs a bridge signer, and from HF23 its proof must carry one at least the
+    // fork's minimum. A node without a seat runs none and is never held to it.
+    if (!bridge_signer_proof_ok(m_blockchain.nettype(), vers, it->second->bridge_seat.runs_signer(), proof->bridge_signer_version))
+      REJECT_PROOF("v" << tools::join(".", min_bridge_signer_version(vers)) << "+ bridge signer version is required of a bridge seat for v"
+                   << static_cast<int>(vers.first) << "." << +vers.second << "+ network proofs");
 
     auto &iproof = proofs[proof->pubkey];
 

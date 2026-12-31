@@ -1996,6 +1996,12 @@ namespace cryptonote
     return true;
   }
   //-----------------------------------------------------------------------------------------------
+  bool core::runs_bridge_signer() const
+  {
+    auto mine = m_master_node_list.get_master_node_list_state({m_master_keys.pub});
+    return !mine.empty() && mine.front().info && mine.front().info->bridge_seat.runs_signer();
+  }
+  //-----------------------------------------------------------------------------------------------
   bool core::submit_uptime_proof()
   {
     if (!m_master_node)
@@ -2006,8 +2012,10 @@ namespace cryptonote
     auto hf_version = get_network_version(m_nettype, height);
     cryptonote_connection_context fake_context{};
 
+    // Only a node that runs a bridge signer reports one; every other node's proof is unchanged.
     auto proof = m_master_node_list.generate_uptime_proof(m_mn_public_ip, storage_https_port(), storage_omq_port(),
-                                                          ss_version, m_quorumnet_port, belnet_version);
+                                                          ss_version, m_quorumnet_port, belnet_version,
+                                                          runs_bridge_signer() ? bridge_signer_version : std::array<uint16_t, 3>{});
     NOTIFY_BTENCODED_UPTIME_PROOF::request req = proof.generate_request();
     relayed = get_protocol()->relay_btencoded_uptime_proof(req, fake_context);
 
@@ -2435,6 +2443,15 @@ namespace cryptonote
             MGINFO_RED(
                 "Failed to submit uptime proof: have not heard from belnet recently. Make sure that it "
                 "is running! It is required to run alongside the Beldex daemon");
+            return;
+          }
+          // Only a bridge seat runs a bridge signer (HF23); no other node waits for one.
+          if (get_network_version(m_nettype, get_current_blockchain_height()) >= hf::hf23_bridge && runs_bridge_signer()
+              && !check_external_ping(m_last_bridge_signer_ping, get_net_config().UPTIME_PROOF_FREQUENCY, "the bridge signer"))
+          {
+            MGINFO_RED(
+                "Failed to submit uptime proof: have not heard from the bridge signer recently. This master "
+                "node has a bridge seat, so its bridge signer must run alongside the Beldex daemon");
             return;
           }
         }

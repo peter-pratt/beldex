@@ -684,6 +684,9 @@ namespace master_nodes
       bool is_active_seat() const { return registered && seated && requested_unbond_height == 0; }
       // Asked to leave, but still serving until its key is retired.
       bool is_exiting_seat() const { return registered && seated && requested_unbond_height != 0; }
+      // Runs a bridge signer: waiting for a seat, seated, or leaving but still serving its key.
+      // From HF23 its uptime proofs need one (see bridge_signer_proof_ok).
+      bool runs_signer() const { return registered && (seated || requested_unbond_height == 0); }
 
       // Phase F forfeiture: a slashed seat is recorded as an unbond that **never
       // unlocks** (bond_unlock_height == UINT64_MAX). This reuses the existing
@@ -1135,7 +1138,7 @@ namespace master_nodes
                                                                    uint16_t storage_omq_port,
                                                                    uint16_t quorumnet_port) const;
 
-    uptime_proof::Proof generate_uptime_proof(uint32_t public_ip, uint16_t storage_port, uint16_t storage_omq_port, std::array<uint16_t, 3> ss_version, uint16_t quorumnet_port, std::array<uint16_t, 3> belnet_version) const;
+    uptime_proof::Proof generate_uptime_proof(uint32_t public_ip, uint16_t storage_port, uint16_t storage_omq_port, std::array<uint16_t, 3> ss_version, uint16_t quorumnet_port, std::array<uint16_t, 3> belnet_version, std::array<uint16_t, 3> bridge_signer_version) const;
 
     //TODO: remove after HF18
     bool handle_uptime_proof(cryptonote::NOTIFY_UPTIME_PROOF::request const &proof, bool &my_uptime_proof_confirmation, crypto::x25519_public_key &x25519_pkey);

@@ -22,6 +22,7 @@ Proof::Proof(
         const std::array<uint16_t, 3> ss_version,
         uint16_t quorumnet_port,
         const std::array<uint16_t, 3> belnet_version,
+        const std::array<uint16_t, 3> bridge_signer_version,
         const master_nodes::master_node_keys& keys) :
     version{BELDEX_VERSION},
     pubkey{keys.pub},
@@ -32,7 +33,8 @@ Proof::Proof(
     storage_https_port{mn_storage_https_port},
     storage_omq_port{mn_storage_omq_port},
     storage_server_version{ss_version},
-    belnet_version{belnet_version}
+    belnet_version{belnet_version},
+    bridge_signer_version{bridge_signer_version}
 {
   crypto::hash hash = hash_uptime_proof();
 
@@ -82,6 +84,15 @@ Proof::Proof(const std::string& serialized_proof)
     for (bt_value const &i: bt_belnet_version){
       belnet_version[k++] = static_cast<uint16_t>(get_int<unsigned>(i));
     }
+    //bridge_signer_version: only a bridge seat's proof has one
+    if (auto it = bt_proof.find("bv"); it != bt_proof.end()) {
+      const bt_list& bt_signer_version = var::get<bt_list>(it->second);
+      if (bt_signer_version.size() != 3)
+        throw std::invalid_argument{"bridge signer version must have 3 parts"};
+      k = 0;
+      for (bt_value const &i: bt_signer_version)
+        bridge_signer_version[k++] = static_cast<uint16_t>(get_int<unsigned>(i));
+    }
   } catch (const std::exception& e) {
     MWARNING("deserialization failed: " <<  e.what());
     throw;
@@ -126,6 +137,11 @@ oxenc::bt_dict Proof::bt_encode_uptime_proof() const
     encoded_proof["pk"] = tools::view_guts(pubkey);
   }
 
+  // Only a bridge seat's proof carries its signer's version, so every other node's proof keeps
+  // the exact bytes (and signature) it had before.
+  if (bridge_signer_version != std::array<uint16_t, 3>{})
+    encoded_proof["bv"] = oxenc::bt_list{{bridge_signer_version[0], bridge_signer_version[1], bridge_signer_version[2]}};
+
   return encoded_proof;
 }
 
@@ -155,7 +171,8 @@ bool operator==(const Proof& lhs, const Proof& rhs)
         (lhs.qnet_port != rhs.qnet_port) ||
         (lhs.version != rhs.version) ||
         (lhs.storage_server_version != rhs.storage_server_version) ||
-        (lhs.belnet_version != rhs.belnet_version))
+        (lhs.belnet_version != rhs.belnet_version) ||
+        (lhs.bridge_signer_version != rhs.bridge_signer_version))
        result = false;
 
    return result;
